@@ -1,0 +1,24 @@
+{
+  "name": "tailnet-mount",
+  "private": false,
+  "version": "1.0.0",
+  "description": "Windows tray app to auto-mount and securely share SMB network drives over Tailscale",
+  "license": "GPL-3.0-only",
+  "author": "shrimpdev <shrimpdev001@gmail.com>",
+  "homepage": "https://shrimpdev.win/en/programs/tailnet-mount/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/shrimpdev-win/tailnet-mount.git"
+  },
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "build:modern": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-modern-installer.ps1",
+    "test:ui": "node e2e/run-ui-e2e.mjs",
+    "check": "node --check ui/i18n.js && node --check ui/app.js"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2"
+  }
+}

@@ -1,0 +1,64 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "TailnetMount",
+  "version": "1.0.0",
+  "identifier": "app.tailnetmount.tray",
+  "build": {
+    "frontendDist": "../ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "TailnetMount",
+        "width": 440,
+        "height": 640,
+        "minWidth": 380,
+        "minHeight": 480,
+        "maxWidth": 520,
+        "maxHeight": 860,
+        "resizable": true,
+        "decorations": false,
+        "visible": false,
+        "skipTaskbar": true,
+        "alwaysOnTop": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; form-action 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "publisher": "shrimpdev",
+    "copyright": "Copyright © 2026 shrimpdev",
+    "shortDescription": "Auto-mount and share SMB drives over Tailscale",
+    "longDescription": "TailnetMount is a lightweight Windows tray app that automatically mounts SMB shared folders from your Tailscale devices as network drives and lets you share local folders with read-only defaults and Tailscale-only firewall isolation.",
+    "windows": {
+      "nsis": {
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "sidebarImage": "nsis/sidebar.bmp",
+        "headerImage": "nsis/header.bmp",
+        "uninstallerHeaderImage": "nsis/header.bmp",
+        "languages": ["English", "Korean", "Japanese", "SimpChinese"],
+        "displayLanguageSelector": false,
+        "customLanguageFiles": {
+          "English": "nsis/English.nsh",
+          "Korean": "nsis/Korean.nsh",
+          "Japanese": "nsis/Japanese.nsh",
+          "SimpChinese": "nsis/SimpChinese.nsh"
+        },
+        "installMode": "currentUser"
+      }
+    },
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ]
+  }
+}

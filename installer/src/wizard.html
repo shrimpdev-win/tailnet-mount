@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>TailnetMount Setup</title>
+  <link rel="icon" href="app-icon.png">
+  <link rel="stylesheet" href="wizard.css">
+  <script defer src="wizard.js"></script>
+</head>
+<body data-mood="ready">
+  <header data-drag>
+    <div id="languages" role="group">
+      <button lang="en" aria-label="English">EN</button>
+      <button lang="ko" aria-label="한국어">한</button>
+      <button lang="ja" aria-label="日本語">日</button>
+      <button lang="zh" aria-label="简体中文">中</button>
+    </div>
+    <div class="dots" aria-hidden="true">
+      <span id="d1" class="on"></span>
+      <span id="d2"></span>
+      <span id="d3"></span>
+    </div>
+    <button id="close">
+      <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>
+    </button>
+  </header>
+
+  <div class="mascot-stage" data-drag>
+    <div class="stage-bar">
+      <span class="ver-chip" id="version"></span>
+      <button class="req-chip" id="required">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.5"/></svg>
+        <span data-i18n="required"></span>
+      </button>
+    </div>
+    <svg class="mascot-svg" viewBox="0 0 220 96" aria-hidden="true">
+      <path class="svg-mesh" d="M36 58 C68 24, 152 24, 184 58"/>
+      <g class="svg-pc">
+        <rect class="svg-pc-body" x="18" y="48" width="34" height="24" rx="6"/>
+        <rect class="svg-pc-screen" x="23" y="53" width="24" height="14" rx="3"/>
+        <rect class="svg-pc-stand" x="29" y="74" width="12" height="3" rx="1.5"/>
+      </g>
+      <g class="svg-drive">
+        <rect class="svg-z-badge" x="168" y="46" width="34" height="28" rx="9"/>
+        <path class="svg-z-glyph" d="M177.5 55.5h8.5l-8.5 9h8.5"/>
+        <circle class="svg-z-dot" cx="191.5" cy="57.2" r="1.4"/>
+        <circle class="svg-z-dot" cx="191.5" cy="63" r="1.4"/>
+      </g>
+      <g class="bob">
+        <path class="svg-folder" d="M74 30a10 10 0 0 1 10-10h16c4 0 7 2 9 5l3 4h24a10 10 0 0 1 10 10v27a12 12 0 0 1-12 12H86a12 12 0 0 1-12-12Z"/>
+        <rect class="svg-face" x="81" y="35" width="58" height="36" rx="9"/>
+        <rect class="svg-eye" x="96" y="47.5" width="5.2" height="6.4" rx="2.6"/>
+        <rect class="svg-eye" x="118.8" y="47.5" width="5.2" height="6.4" rx="2.6"/>
+        <path id="mascotMouth" class="svg-mouth" d="M104 58 Q110 63.5 116 58"/>
+        <g class="svg-sparkles">
+          <path class="spark-gold" d="M62 16l2 5.5 5.5 2-5.5 2-2 5.5-2-5.5-5.5-2 5.5-2Z"/>
+          <path class="spark-mint" d="M158 13l1.5 4.2 4.2 1.5-4.2 1.5-1.5 4.2-1.5-4.2-4.2-1.5 4.2-1.5Z"/>
+        </g>
+      </g>
+    </svg>
+  </div>
+
+  <main>
+    <section id="start">
+      <h1 data-i18n="welcome"></h1>
+      <p class="lead" data-i18n="subtitle"></p>
+      <div class="pills">
+        <button class="pill-opt" id="startup" role="switch" aria-checked="true">
+          <span class="pill-text">
+            <strong data-i18n="startup"></strong>
+            <small data-i18n="startupDesc"></small>
+          </span>
+          <span class="chk" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><path d="m5 12.5 4.2 4.2L19 7"/></svg>
+          </span>
+        </button>
+        <button class="pill-opt" id="desktop" role="switch" aria-checked="false">
+          <span class="pill-text">
+            <strong data-i18n="desktop"></strong>
+            <small data-i18n="desktopDesc"></small>
+          </span>
+          <span class="chk" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><path d="m5 12.5 4.2 4.2L19 7"/></svg>
+          </span>
+        </button>
+      </div>
+      <button id="install" class="primary">
+        <span data-i18n="installButton"></span>
+        <svg viewBox="0 0 24 24"><path d="M5 12h14m-5-5 5 5-5 5"/></svg>
+      </button>
+      <footer class="meta">
+        <div id="location" tabindex="0">
+          <svg viewBox="0 0 24 24"><path d="M2 7a2 2 0 0 1 2-2h5l3 3h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2Z"/></svg>
+          <span id="path" dir="ltr"></span>
+        </div>
+        <button id="licenseButton" class="subtle">GPL-3.0</button>
+      </footer>
+    </section>
+
+    <section id="license" hidden>
+      <h1 data-i18n="licenseTitle"></h1>
+      <pre id="terms" tabindex="0"></pre>
+      <footer class="lic-foot">
+        <button id="gnu" class="subtle">gnu.org ↗</button>
+        <button class="primary compact" id="back" data-i18n="back"></button>
+      </footer>
+    </section>
+
+    <section id="progress" class="center" hidden role="status">
+      <h1 id="step"></h1>
+      <p id="stage"></p>
+      <progress id="bar" max="100" value="15"></progress>
+    </section>
+
+    <section id="done" class="center" hidden>
+      <h1 data-i18n="done"></h1>
+      <p id="finishText"></p>
+      <div class="stack-actions">
+        <button id="launch" class="primary" data-i18n="launch"></button>
+        <button id="download" class="secondary" data-i18n="download"></button>
+      </div>
+    </section>
+
+    <section id="error" class="center" role="alert" hidden>
+      <h1 data-i18n="errorTitle"></h1>
+      <p id="reason"></p>
+      <div class="stack-actions">
+        <button id="retry" class="primary" data-i18n="retry"></button>
+        <button id="cancel" class="secondary" data-i18n="close"></button>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

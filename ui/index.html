@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en" data-theme="auto">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TailnetMount for Tailscale</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="i18n.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header data-tauri-drag-region>
+    <div class="brand" data-tauri-drag-region>
+      <img src="app-icon.png" width="40" height="40" alt="" draggable="false" data-tauri-drag-region>
+      <div data-tauri-drag-region>
+        <h1 data-tauri-drag-region>TailnetMount</h1>
+        <div id="network" role="status" data-tauri-drag-region data-i18n="initializing"></div>
+      </div>
+    </div>
+    <div class="tools">
+      <button id="pin" type="button" data-i18n-title="pin" data-i18n-aria="pin" aria-pressed="false" disabled></button>
+      <button id="refresh" type="button" data-i18n-title="refresh" data-i18n-aria="refresh"></button>
+      <button id="settings" type="button" data-i18n-title="settings" data-i18n-aria="settings" aria-haspopup="dialog"></button>
+      <button id="hide" type="button" data-i18n-title="hide" data-i18n-aria="hide"></button>
+    </div>
+  </header>
+  <nav role="tablist" data-i18n-aria="tabs">
+    <button type="button" role="tab" id="remote-tab" aria-selected="true" aria-controls="remote">
+      <span data-i18n="remote"></span><span id="active-count" class="count">0</span><span id="error-count" class="count danger" hidden></span>
+    </button>
+    <button type="button" role="tab" id="local-tab" aria-selected="false" aria-controls="local" tabindex="-1">
+      <span data-i18n="local"></span><span id="local-count" class="count">0</span>
+    </button>
+  </nav>
+  <main>
+    <section id="remote" role="tabpanel" aria-labelledby="remote-tab" tabindex="0">
+      <div id="quick" hidden>
+        <h2 id="drives-label"><span data-i18n="quick"></span> <span id="drives-count" class="count">0</span></h2>
+        <div id="drives" aria-labelledby="drives-label"></div>
+      </div>
+      <div id="setup" class="card" role="status">
+        <h2 id="setup-title" data-i18n="initializing"></h2>
+        <p id="setup-detail"></p>
+        <ol id="steps" hidden>
+          <li data-i18n="step1"></li>
+          <li data-i18n="step2"></li>
+          <li data-i18n="step3"></li>
+        </ol>
+        <div class="cluster">
+          <button type="button" class="primary" id="download" data-i18n="download" hidden></button>
+          <button type="button" class="outline" id="check" data-i18n="check" hidden></button>
+        </div>
+      </div>
+      <div id="browse" hidden>
+        <div class="filters">
+          <label class="search">
+            <input id="search" type="search" data-i18n-placeholder="search" data-i18n-aria="searchHint" data-i18n-title="searchHint">
+          </label>
+          <button id="errors" type="button" class="outline" aria-pressed="false" data-i18n="errors"></button>
+        </div>
+        <div class="section-line"><h2 id="peers-label"></h2><span id="observed"></span></div>
+        <div id="peers" aria-labelledby="peers-label"></div>
+        <p id="empty" class="empty" hidden></p>
+      </div>
+    </section>
+    <section id="local" role="tabpanel" aria-labelledby="local-tab" tabindex="0" hidden>
+      <div class="local-section">
+        <div class="section-line">
+          <h2><span data-i18n="myFolders"></span><span id="managed-count" class="count">0</span></h2>
+          <button id="add" class="primary" type="button" disabled data-i18n="add"></button>
+        </div>
+        <div id="local-error" class="notice warn" role="alert" hidden>
+          <strong data-i18n="localError"></strong>
+          <p id="local-detail"></p><button type="button" class="outline" id="recheck" data-i18n="check"></button>
+        </div>
+        <div id="managed" class="cards"></div>
+        <p id="no-local" class="empty" data-i18n="noLocal"></p>
+        <div class="account card">
+          <div class="section-line"><h3 id="self" data-i18n="thisPC"></h3><button type="button" id="copy-account" disabled data-i18n="copyAccount"></button></div>
+          <strong id="account" class="selectable" data-i18n="checking"></strong>
+          <p data-i18n="accountTip"></p>
+        </div>
+      </div>
+      <div id="external-group" hidden>
+        <h2 data-i18n="external"></h2>
+        <div id="external" class="cards"></div>
+      </div>
+    </section>
+  </main>
+  <aside id="toast" hidden>
+    <div id="toast-message" class="selectable" role="status" tabindex="0"></div>
+    <div class="actions"><button id="copy-toast" type="button" data-i18n="copyError"></button><button id="close-toast" type="button" data-i18n="close"></button></div>
+  </aside>
+  <footer>
+    <button id="warning" type="button" class="warn" hidden></button>
+    <div class="section-line">
+      <label><input type="checkbox" id="autostart" disabled> <span data-i18n="autostart"></span></label>
+      <button id="quit" type="button" data-i18n="quit"></button>
+    </div>
+  </footer>
+  <dialog id="preferences" aria-labelledby="preferences-title">
+    <div class="section-line">
+      <h2 id="preferences-title" data-i18n="settings"></h2>
+      <button id="close-settings" type="button" data-i18n-title="close" data-i18n-aria="close" autofocus></button>
+    </div>
+    <h3 id="language-label" data-i18n="language"></h3>
+    <div class="options" role="group" aria-labelledby="language-label" id="languages"></div>
+    <h3 id="theme-label" data-i18n="theme"></h3>
+    <div class="options" role="group" aria-labelledby="theme-label" id="themes"></div>
+    <h3 data-i18n="about"></h3>
+    <strong>TailnetMount <span id="version"></span> · GPL-3.0-only</strong>
+    <p data-i18n="subtitle"></p>
+    <p data-i18n="disclaimer"></p>
+    <div class="cluster">
+      <button id="website" type="button" data-i18n="site"></button>
+      <button id="github" type="button">GitHub</button>
+      <button id="license" type="button" data-i18n="license"></button>
+    </div>
+  </dialog>
+  <dialog id="sheet" aria-modal="true" aria-labelledby="sheet-title" aria-describedby="sheet-description">
+    <form id="sheet-form">
+      <h2 id="sheet-title"></h2>
+      <div class="sheet-content">
+        <p id="sheet-description" class="selectable"></p>
+        <div id="sheet-fields"></div>
+        <p id="sheet-error" role="alert" class="danger" hidden></p>
+      </div>
+      <div class="actions">
+        <button id="cancel" type="button" class="outline" autofocus data-i18n="cancel"></button>
+        <button id="confirm" type="submit" class="primary" data-i18n="confirm"></button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>

@@ -1,0 +1,55 @@
+name: Checks
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      - name: Install frontend tools
+        run: npm ci
+
+      - name: Check translations
+        run: node --check ui/i18n.js
+
+      - name: Check UI syntax
+        run: node --check ui/app.js
+
+      - name: Run browser tests
+        run: npm run test:ui
+
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+
+      - name: Select stable Rust
+        run: rustup default stable
+
+      - name: Check formatting
+        run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
+
+      - name: Lint Rust
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Run Rust tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Check installer formatting
+        run: cargo fmt --manifest-path installer/Cargo.toml --check
+
+      - name: Lint installer
+        run: cargo clippy --manifest-path installer/Cargo.toml --all-targets -- -D warnings
+
+      - name: Run installer tests
+        run: cargo test --manifest-path installer/Cargo.toml
