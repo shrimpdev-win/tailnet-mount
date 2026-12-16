@@ -11,6 +11,8 @@ let state = null;
 let serial = 0;
 let refreshing = false;
 let subscribed = false;
+let hiddenSubscribed = false;
+let cleanupBusy = false;
 let savingStart = false;
 let picking = false;
 let highlightedErrors = false;
@@ -134,6 +136,7 @@ function resumeToast() {
   timer = setTimeout(() => { $("toast").hidden = true; }, toastTime);
 }
 function toast(text, kind = "info", copyText = text) {
+  const canCopy = copyText !== null;
   const box = $("toast");
   const focus = document.activeElement;
   if (!box.contains(focus)) toastReturn = activeSheet?.targets || returnPoint(focus);
@@ -141,9 +144,9 @@ function toast(text, kind = "info", copyText = text) {
   box.className = kind;
   $("toast-message").setAttribute("role", alert ? "alert" : "status");
   label($("toast-message"), text);
-  $("copy-toast").hidden = !alert;
-  label($("copy-toast"), text !== copyText ? t("copyPath") : t("copyError"));
-  $("copy-toast").onclick = () => copy(copyText);
+  $("copy-toast").hidden = !alert || !canCopy;
+  label($("copy-toast"), canCopy && text !== copyText ? t("copyPath") : t("copyError"));
+  $("copy-toast").onclick = canCopy ? () => copy(copyText) : null;
   box.hidden = false;
   $("toast-message").scrollTop = 0;
   if (!sheet.open && focus?.closest("main")) {
@@ -212,21 +215,39 @@ function sheetError(text) {
   $("sheet-error").hidden = false;
   $("sheet-error").scrollIntoView({ block: "nearest" });
 }
-$("cancel").onclick = () => { if (!submitting) sheet.close(); };
+function clearPicked() {
+  invoke("clear_picked_share").catch(err => toast(message(err), "error"));
+}
+function cancelSheet() {
+  if (activeSheet?.picked) {
+    activeSheet.picked = false;
+    clearPicked();
+  }
+  sheet.close();
+}
+$("cancel").onclick = () => { if (!submitting) cancelSheet(); };
 sheet.oncancel = ev => ev.preventDefault();
 $("sheet-form").onsubmit = async ev => {
   ev.preventDefault();
   if (submitting || !sheet.open || !activeSheet?.run || $("confirm").disabled) return;
   submitting = true;
-  const caption = $("confirm").textContent;
+  const view = activeSheet;
+  let caption = $("confirm").textContent;
   $("sheet-fields").inert = $("cancel").disabled = $("confirm").disabled = true;
   $("sheet-form").setAttribute("aria-busy", "true");
   label($("confirm"), t("working"));
   try {
-    await activeSheet.run();
-    sheet.close();
+    const next = await view.run();
+    if (!ownsSheet(view)) return;
+    if (typeof next === "function") {
+      next();
+      caption = $("confirm").textContent;
+    } else {
+      sheet.close();
+    }
   } catch (err) {
-    sheetError(message(err));
+    if (ownsSheet(view)) sheetError(message(err));
+    else toast(message(err), "error");
   } finally {
     submitting = false;
     $("sheet-fields").inert = $("cancel").disabled = $("confirm").disabled = false;
@@ -316,8 +337,13 @@ async function syncAuthWindow() {
     authInFlight = false;
   }
 }
-function releaseLoginWindow() {
+function clearPasswords() {
   for (const v of peers.values()) clearPass(v);
+}
+function releaseLoginWindow() {
+  clearPasswords();
+  if (activeSheet?.picked) cancelSheet();
+  else if (picking) clearPicked();
   syncAuthWindow();
 }
 async function hideWindow() {
@@ -337,7 +363,7 @@ $("hide").onclick = hideWindow;
 
 const tabs = Array.from(document.querySelectorAll('[role="tab"]'));
 function selectTab(tab) {
-  if (tab.getAttribute("aria-selected") !== "true") maskPasswords();
+  if (tab.getAttribute("aria-selected") !== "true") clearPasswords();
   for (const item of tabs) {
     item.tabIndex = item === tab ? 0 : -1;
     item.setAttribute("aria-selected", String(item === tab));
@@ -367,8 +393,12 @@ async function openDrive(p, mount) {
   try {
     await invoke("open_drive", { letter: mount.letter, expectedIp: p.ip, expectedShare: mount.share });
   } catch (err) {
+    if (err?.canCopyPath !== true) {
+      toast(t("verifyDrive"), "warning", null);
+      return;
+    }
     const unc = "\\\\" + p.ip + "\\" + mount.share;
-    toast(message(err, t("openFailed")) + "\n" + t("openTip") + "\n" + unc, "error", unc);
+    toast(message(err.message, t("openFailed")) + "\n" + t("openTip") + "\n" + unc, "error", unc);
   }
 }
 
@@ -685,7 +715,8 @@ function dismissLogin(v) {
 }
 
 async function login(v) {
-  const { ip } = v.p;
+  const { ip, id: peerId } = v.p;
+  const { tailnetId } = state;
   const { user, pass, remember } = v.form.parts;
   if (!available(v.p) || locked(v) || v.cleanup) return;
   if (!user.value.trim()) {
@@ -702,7 +733,7 @@ async function login(v) {
   v.conflict = false;
   paint();
   try {
-    const request = invoke("login", { ip, user: user.value.trim(), pass: pass.value, remember: remember.checked });
+    const request = invoke("login", { ip, peerId, tailnetId, user: user.value.trim(), pass: pass.value, remember: remember.checked });
     clearPass(v);
     const result = await request;
     if (!current(v) || seq !== v.seq) {
@@ -743,15 +774,21 @@ function logoutNotes(out) {
   return notes;
 }
 
+function credentialWarning(p) {
+  return p.credCheckFailed ? t("credCheckFailed") : p.credForeign ? t("foreignCred") : "";
+}
+
 function logout(v, retry = false) {
-  const { ip, name, mounts, savedUser } = v.p;
+  const { ip, name, mounts, savedUser, credForeign, credCheckFailed } = v.p;
+  const warning = credentialWarning(v.p);
   const targets = mounts.map(m => m.letter + ": " + m.share).join(", ");
   const impact = name + " · " + ip + "\n" + (savedUser || t("pcAccount")) +
-    "\n" + t("logoutWarn") + "\n" +
+    "\n" + (warning ? warning + "\n" : "") + t("logoutWarn") + "\n" +
     (targets ? t("targets", mounts.length) + " · " + targets : t("noSaved")) +
     (retry ? "\n" + t("passAgain") : "");
   showSheet(t("logoutTitle"), impact, t("logout"), async () => {
     if (!current(v) || locked(v) || v.p.savedUser !== savedUser ||
+      v.p.credForeign !== credForeign || v.p.credCheckFailed !== credCheckFailed ||
       v.p.mounts.map(m => m.letter + ": " + m.share).join(", ") !== targets) throw t("changed");
     const seq = ++v.seq;
     pendingListAfterAuth.delete(ip);
@@ -789,7 +826,7 @@ function makePeer(p, key) {
   v.el = node("article", "peer");
   v.head = button("", "peer-head", () => {
     if (openPeers.has(key)) {
-      maskPass(v);
+      clearPass(v);
       openPeers.delete(key);
       pendingListAfterAuth.delete(v.p.ip);
     }
@@ -833,7 +870,9 @@ function makePeer(p, key) {
   v.logout = button(t("logout"), "danger", () => logout(v));
   const section = node("div", "section-line");
   section.append(v.session, v.logout);
-  v.credentials.append(v.credName, section);
+  v.credWarning = node("p", "warn credential-warning");
+  v.credWarning.setAttribute("role", "alert");
+  v.credentials.append(v.credName, v.credWarning, section);
   v.form = loginPanel(v);
   v.details.append(v.address, v.cleanupBox, v.rows, v.info, controls, v.credentials, v.form);
   v.el.append(v.head, v.details);
@@ -898,13 +937,17 @@ function paintPeer(v) {
   v.retry.disabled = busy || (!ready && refreshing);
   v.signIn.hidden = !ready || !!v.cleanup || v.auth || !["auth", "error", "signed_out"].includes(list.status);
   v.signIn.disabled = busy;
-  v.credentials.hidden = !(p.hasCred || p.savedUser || p.sessionVerified || list.status === "auth" || v.auth || (!p.inTailnet && p.mounts.length));
-  label(v.credName, p.savedUser ? t("savedUser", p.savedUser) : p.hasCred ? t("hasCred") : t("noCred"));
+  const warning = credentialWarning(p);
+  v.credentials.hidden = !(warning || p.hasCred || p.savedUser || p.sessionVerified || list.status === "auth" || v.auth || (!p.inTailnet && p.mounts.length));
+  v.credWarning.hidden = !warning;
+  label(v.credWarning, warning);
+  v.credName.hidden = !!p.credCheckFailed;
+  label(v.credName, !warning && p.savedUser ? t("savedUser", p.savedUser) : p.hasCred ? t("hasCred") : t("noCred"));
   label(v.session, p.sessionVerified ? t("verified") : p.hasCred || p.savedUser ? t("unverified") : t("noSession"));
   v.logout.disabled = busy || p.ipv6Only;
   v.logout.hidden = !!v.cleanup;
   v.form.hidden = !v.auth || !!v.cleanup || !p.inTailnet;
-  if (v.form.hidden) maskPass(v);
+  if (v.form.hidden) clearPass(v);
   const a = v.form.parts;
   label(a.badge, t("keepOpen"));
   label(a.userLabel, t("username"));
@@ -974,7 +1017,7 @@ function loadShares(v, afterAuth = false) {
       v.conflict = result.code === 1219;
       v.invalid = result.code != null || result.message
         ? { code: result.code, raw: result.message, key: "authRequired" } : "";
-      if (!v.form.parts.user.value) v.form.parts.user.value = v.p.savedUser || "";
+      if (!v.form.parts.user.value && !credentialWarning(v.p)) v.form.parts.user.value = v.p.savedUser || "";
     }
     paint();
     if (opening && v.form.getClientRects().length && !sheet.open && !preferences.open) {
@@ -992,7 +1035,7 @@ function filterPeers() {
     const fields = [p.name, p.ip, ...(v.list.shares || []), ...p.mounts.flatMap(m => [m.share, m.letter + ":"])];
     const editing = v.auth && v.form.contains(document.activeElement);
     const visible = editing || ((!highlightedErrors || peerError(v)) && fields.some(text => text.toLowerCase().includes(query)));
-    if (!visible) maskPass(v);
+    if (!visible) clearPass(v);
     v.el.hidden = !visible;
     if (visible) count++;
   }
@@ -1002,8 +1045,12 @@ function filterPeers() {
   label($("empty"), peers.size ? t("noMatch") :
     t("noPeers"));
 }
-$("search").oninput = filterPeers;
+$("search").oninput = () => {
+  clearPasswords();
+  filterPeers();
+};
 $("errors").onclick = () => {
+  clearPasswords();
   highlightedErrors = !highlightedErrors;
   $("errors").setAttribute("aria-pressed", String(highlightedErrors));
   filterPeers();
@@ -1088,6 +1135,13 @@ function accept(next) {
       if (v.list.status !== "idle" || v.p.smb) v.seq++;
       v.list = { status: "idle" };
     }
+    if ((p.credForeign || p.credCheckFailed) &&
+        (old.get(key) !== v || p.credForeign !== v.p.credForeign || p.credCheckFailed !== v.p.credCheckFailed)) {
+      v.form.parts.user.value = "";
+      v.form.parts.remember.checked = false;
+      clearPass(v);
+    }
+    if (!p.inTailnet || next.tailscale !== "ok") clearPass(v);
     v.p = p;
     peers.set(key, v);
   }
@@ -1151,6 +1205,43 @@ function permissionPicker() {
   return { rights, read };
 }
 
+async function submitShare(view, command, args, validate, fallback, confirmed = false) {
+  if (!ownsSheet(view)) throw t("shareChanged");
+  validate();
+  const result = await invoke(command, args);
+  const removing = command === "remove_share";
+  if (!result.needsConfirm) {
+    if (view.picked && result.cancelled) clearPicked();
+    view.picked = false;
+    shareOutcome(result, fallback, removing);
+    return;
+  }
+  if (!ownsSheet(view)) return;
+  accept(result.snapshot);
+  // Never reuse approval if the backend asks for another review.
+  if (confirmed || result.needsConfirm !== (removing ? "open_files" : "exposure")) {
+    view.confirm.hidden = true;
+    throw t("shareChanged");
+  }
+  const count = result.openFilesCount;
+  const warning = removing
+    ? [Number.isInteger(count) ? t("fileCount", count) : t("fileCountUnknown"), t("remoteLoss")]
+    : [t(result.exposure === "broader_firewall" ? "exposureBroader" : "exposureUnknown")];
+  const approved = removing ? { ...args, forceOpenFiles: true } : { ...args, allowBroader: true };
+  return () => {
+    sheet.setAttribute("role", "alertdialog");
+    label($("sheet-title"), t(removing ? "remoteFiles" : "checkExposure"));
+    label($("sheet-description"), [args.name, args.path, ...warning, t("uac")].filter(Boolean).join("\n\n"));
+    view.fields.replaceChildren();
+    $("sheet-error").hidden = true;
+    sheet.querySelector(".sheet-content").scrollTop = 0;
+    view.confirm.classList.add("danger");
+    label(view.confirm, t(removing ? "forceStop" : "continueShare"));
+    view.run = () => submitShare(view, command, approved, validate, fallback, true);
+    queueMicrotask(() => { if (ownsSheet(view)) $("cancel").focus(); });
+  };
+}
+
 function review(candidate) {
   const { path, suggestedName, accountName, tailnetReady, tailnetWarning, alreadyShared } = candidate;
   const name = node("input");
@@ -1162,18 +1253,22 @@ function review(candidate) {
   nameLabel.htmlFor = name.id;
   const { rights, read } = permissionPicker();
   const originalNet = state.tailnetId;
-  const view = showSheet(t("review"), path + "\n" + t("access") + " · " + accountName, t("start"), async () => {
-    if (!tailnetReady || state.tailscale !== "ok" || state.tailnetId !== originalNet || state.localSharesError) {
-      throw t("recheckNet");
-    }
+  const validate = () => {
+    if (!tailnetReady || state.tailscale !== "ok" || state.tailnetId !== originalNet || state.localSharesError ||
+        state.selfAccount !== accountName) throw t("recheckNet");
+    if (state.myShares.some(s => s.name.toLowerCase() === name.value.toLowerCase())) throw t("duplicate");
+  };
+  const view = showSheet(t("review"), path + "\n" + t("access") + " · " + accountName, t("start"), () => {
     const value = name.value;
     if (!value.trim() || value !== value.trim() || /[\\/\[\]:|<>+=;,?*"\u2018-\u201f\u0000-\u001f\u007f-\u009f]|[.$]$/u.test(value) ||
       /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(value)) throw t("badName");
-    if (state.myShares.some(s => s.name.toLowerCase() === value.toLowerCase())) throw t("duplicate");
-    const result = await invoke("create_share", { path, name: value, readOnly: read.checked });
-    shareOutcome(result, t("started"));
+    return submitShare(view, "create_share", { path, name: value, readOnly: read.checked, allowBroader: false }, validate, t("started"));
   }, false, $("add"));
-  if (!view) return sheetOccupied();
+  if (!view) {
+    clearPicked();
+    return sheetOccupied();
+  }
+  view.picked = true;
   const { fields } = view;
   fields.append(nameLabel, name, rights,
     node("p", "", t("firewall")));
@@ -1188,7 +1283,10 @@ $("add").onclick = async () => {
   paintLocal();
   try {
     const candidate = await invoke("pick_share_folder");
-    if (candidate) review(candidate);
+    if (candidate) {
+      if (hideRequested || document.hidden) clearPicked();
+      else review(candidate);
+    }
   } catch (err) {
     toast(message(err, t("pickFailed")), "error");
   } finally {
@@ -1206,15 +1304,19 @@ function editLocal(s, remove) {
     : picker ? t("pickPermission")
     : readOnly ? t("readWarn")
     : t("editWarn");
-  const view = showSheet(action, [s.name, s.path, account, impact, t("uac")].filter(Boolean).join("\n"), action, async () => {
+  const originalNet = state.tailnetId;
+  const validate = () => {
     const live = state.myShares.find(item => item.name === s.name);
     if (state.localSharesError || !live?.managed || !live.canModify || live.path !== s.path ||
       live.readOnly !== s.readOnly || account !== state.selfAccount || live.aclStatus !== s.aclStatus) {
       throw t("shareChanged");
     }
-    const result = remove ? await invoke("remove_share", { name: s.name })
-      : await invoke("set_share_mode", { name: s.name, readOnly: picker ? picker.read.checked : readOnly });
-    shareOutcome(result, remove ? t("shareStopped") : t("updated"), remove);
+    if (!remove && originalNet !== state.tailnetId) throw t("recheckNet");
+  };
+  const view = showSheet(action, [s.name, s.path, account, impact, t("uac")].filter(Boolean).join("\n"), action, () => {
+    return remove
+      ? submitShare(view, "remove_share", { name: s.name, forceOpenFiles: false }, validate, t("shareStopped"))
+      : submitShare(view, "set_share_mode", { name: s.name, readOnly: picker ? picker.read.checked : readOnly, allowBroader: false }, validate, t("updated"));
   }, remove || !readOnly);
   if (view && picker) {
     view.fields.append(picker.rights);
@@ -1265,12 +1367,35 @@ function updateLocal(el, s) {
     label(badge, text);
   });
   if (s.managed) {
-    change.disabled = stop.disabled = picking || !s.canModify || !!state.localSharesError;
+    change.disabled = stop.disabled = cleanupBusy || picking || !s.canModify || !!state.localSharesError;
     change.onclick = () => editLocal(s, false);
     stop.onclick = () => editLocal(s, true);
   }
 }
+$("retry-cleanup").onclick = async () => {
+  if (cleanupBusy || !state?.firewallCleanupPending) return;
+  cleanupBusy = true;
+  paintLocal();
+  try {
+    const result = await invoke("retry_firewall_cleanup");
+    accept(result.snapshot);
+    if (result.cancelled) toast(t("cancelled"));
+    else if (state.firewallCleanupPending) toast(t("cleanupPending"), "warning");
+    else {
+      const cleaned = message(result.message, t("cleaned"));
+      const warning = message(result.snapshot.persistenceWarning, "");
+      toast(warning ? cleaned + "\n" + warning : cleaned, warning ? "warning" : "success");
+    }
+  } catch (err) {
+    toast(message(err, t("cleanupPending")), "warning");
+  } finally {
+    cleanupBusy = false;
+    paintLocal();
+  }
+};
 function paintLocal() {
+  $("cleanup-pending").hidden = !state.firewallCleanupPending;
+  $("retry-cleanup").disabled = cleanupBusy || picking || !!state.localSharesError;
   const managed = state.myShares.filter(s => s.managed);
   const external = state.myShares.filter(s => !s.managed);
   label($("managed-count"), state.localSharesError ? "?" : String(managed.length));
@@ -1280,7 +1405,7 @@ function paintLocal() {
   $("copy-account").disabled = !state.selfAccount;
   $("local-error").hidden = !state.localSharesError;
   label($("local-detail"), message(state.localSharesError, t("outdated")));
-  $("add").disabled = picking || state.phase !== "ready" || !!state.localSharesError;
+  $("add").disabled = cleanupBusy || picking || state.phase !== "ready" || !!state.localSharesError;
   label($("add"), picking ? t("picking") : t("add"));
   $("no-local").hidden = !!managed.length || !!state.localSharesError;
   $("external-group").hidden = !external.length;
@@ -1328,7 +1453,7 @@ document.addEventListener("keydown", ev => {
   ev.preventDefault();
   if (preferences.open) return preferences.close();
   if (sheet.open) {
-    if (!submitting) sheet.close();
+    if (!submitting) cancelSheet();
     return;
   }
   const active = Array.from(peers.values()).find(v => v.auth && v.form.contains(ev.target));
@@ -1352,6 +1477,13 @@ async function refresh() {
   try {
     const initial = !subscribed || !state;
     const generations = new Map(Array.from(peers.values(), v => [v, v.seq]));
+    if (!hiddenSubscribed) {
+      await window.__TAURI__.event.listen("window-hidden", () => {
+        hideRequested = true;
+        releaseLoginWindow();
+      });
+      hiddenSubscribed = true;
+    }
     if (!subscribed) {
       await window.__TAURI__.event.listen("state", event => {
         try { accept(event.payload); } catch (err) { toast(message(err), "error"); }

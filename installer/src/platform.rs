@@ -25,7 +25,12 @@ use windows_sys::{
         Globalization::{CompareStringOrdinal, CSTR_EQUAL},
         Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND},
         Storage::FileSystem::{GetDriveTypeW, FILE_ATTRIBUTE_REPARSE_POINT},
-        System::Com::CoTaskMemFree,
+        System::{
+            Com::CoTaskMemFree,
+            LibraryLoader::{
+                SetDefaultDllDirectories, SetDllDirectoryW, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+            },
+        },
         UI::{
             Shell::{
                 FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_ProgramFiles, FOLDERID_Programs,
@@ -35,7 +40,10 @@ use windows_sys::{
         },
     },
 };
-use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+use winreg::{
+    enums::{HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_WOW64_64KEY},
+    RegKey,
+};
 
 pub fn clear_webview_environment() {
     // Called before starting any threads, including WebView2.
@@ -48,6 +56,18 @@ pub fn clear_webview_environment() {
             env::remove_var(key);
         }
     }
+}
+
+pub fn harden_dll_search() -> io::Result<()> {
+    // An empty UTF-16 string excludes the working directory. NULL restores defaults.
+    unsafe {
+        if SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) == 0
+            || SetDllDirectoryW([0u16].as_ptr()) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 pub fn round_window(hwnd: isize) {
@@ -117,6 +137,77 @@ pub fn install_dir() -> Option<PathBuf> {
     known_folder(&FOLDERID_LocalAppData)
         .map(|p| p.join("TailnetMount"))
         .filter(|p| local_path(p))
+}
+
+fn registration_path(location: &str, uninstall: &str) -> Option<PathBuf> {
+    let location = location.trim();
+    let folder = if !location.is_empty() {
+        let path = match location.strip_prefix('"') {
+            Some(quoted) => quoted.strip_suffix('"')?,
+            None => location,
+        };
+        Path::new(path)
+    } else {
+        // Read the NSIS executable path only. Never run the registered command.
+        let command = uninstall.trim();
+        let exe = if let Some(quoted) = command.strip_prefix('"') {
+            let (exe, args) = quoted.split_once('"')?;
+            if !args.is_empty() && !args.starts_with(char::is_whitespace) {
+                return None;
+            }
+            exe
+        } else {
+            command.split_once(" /").map_or(command, |(exe, _)| exe)
+        };
+        let path = Path::new(exe);
+        if !path.file_name()?.eq_ignore_ascii_case("uninstall.exe") {
+            return None;
+        }
+        path.parent()?
+    };
+    folder.is_absolute().then(|| folder.to_path_buf())
+}
+
+pub fn registered_install_dir() -> io::Result<Option<PathBuf>> {
+    // Only an absent registration means a fresh install.
+    let key = match RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(
+        r"Software\Microsoft\Windows\CurrentVersion\Uninstall\TailnetMount",
+        KEY_QUERY_VALUE | KEY_WOW64_64KEY,
+    ) {
+        Ok(key) => key,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let location = match key.get_value::<String, _>("InstallLocation") {
+        Ok(value) => value,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let uninstall = if location.trim().is_empty() {
+        key.get_value::<String, _>("UninstallString")?
+    } else {
+        String::new()
+    };
+    registration_path(&location, &uninstall)
+        .map(Some)
+        .ok_or_else(|| io::ErrorKind::InvalidData.into())
+}
+
+pub fn same_install_dir(a: &Path, b: &Path) -> bool {
+    // Normalize separators and trailing slashes without opening registry paths.
+    let normalized = |path: &Path| {
+        path.components()
+            .collect::<PathBuf>()
+            .as_os_str()
+            .encode_wide()
+            .collect::<Vec<_>>()
+    };
+    let (a, b) = (normalized(a), normalized(b));
+    a.len() == b.len()
+        && unsafe {
+            CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1)
+                == CSTR_EQUAL
+        }
 }
 
 pub fn installed_exe() -> Option<PathBuf> {
@@ -257,6 +348,24 @@ pub fn open_link(target: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nsis_registration_prefers_location_and_falls_back_to_uninstaller() {
+        let dir = PathBuf::from(r"D:\Test Account\TailnetMount");
+        for (location, uninstall) in [
+            (
+                r#""D:\Test Account\TailnetMount""#,
+                r"C:\other\uninstall.exe",
+            ),
+            ("", r#""D:\Test Account\TailnetMount\uninstall.exe" /S"#),
+            ("", r"D:\Test Account\TailnetMount\uninstall.exe"),
+        ] {
+            assert_eq!(registration_path(location, uninstall).as_ref(), Some(&dir));
+        }
+        for invalid in ["", "uninstall.exe", r#""D:\broken\uninstall.exe"#] {
+            assert_eq!(registration_path("", invalid), None);
+        }
+    }
+
     #[test]
     fn shortcuts_only_replace_the_same_target() {
         let scratch = crate::payload::Scratch::create().unwrap();

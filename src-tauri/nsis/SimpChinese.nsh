@@ -33,4 +33,4 @@ LangString webview2DownloadSuccess ${LANG_SIMPCHINESE} "已下载 WebView2 安�
 LangString webview2Downloading ${LANG_SIMPCHINESE} "正在下载 WebView2 安装程序…"
 LangString webview2InstallError ${LANG_SIMPCHINESE} "WebView2 安装失败（退出代码 $1）。"
 LangString webview2InstallSuccess ${LANG_SIMPCHINESE} "WebView2 安装完成。"
-LangString deleteAppData ${LANG_SIMPCHINESE} "删除 WebView 数据（含缓存）和安装设置"
+LangString deleteAppData ${LANG_SIMPCHINESE} "删除 WebView 数据和安装设置$\r$\n保留 Windows 共享文件夹、已保存的凭据和驱动器设置。"

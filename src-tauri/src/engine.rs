@@ -79,6 +79,8 @@ pub struct PeerView {
     pub smb: bool,
     pub smb_probe_state: String,
     pub has_cred: bool,
+    pub cred_foreign: bool,
+    pub cred_check_failed: bool,
     pub saved_user: Option<String>,
     pub session_verified: bool,
     pub mounts: Vec<MountView>,
@@ -114,6 +116,7 @@ pub struct Snapshot {
     pub autostart_status: String,
     pub persistence_warning: Option<Notice>,
     pub local_shares_error: Option<Notice>,
+    pub firewall_cleanup_pending: bool,
     pub last_observed_at: u64,
     pub peers: Vec<PeerView>,
     pub my_shares: Vec<LocalShareView>,
@@ -163,10 +166,19 @@ impl Network {
     }
 }
 
+pub type PeerIdentity = VerifiedPeer;
+
 pub struct VerifiedPeer {
     observed: Instant,
     meta: PeerMeta,
 }
+impl VerifiedPeer {
+    pub fn matches_selection(&self, peer: Option<&str>, tailnet: Option<&str>) -> bool {
+        peer.is_none_or(|id| id == self.meta.id)
+            && tailnet.is_none_or(|id| id == self.meta.tailnet_id)
+    }
+}
+
 impl Network {
     fn verify(&self, ip: &str) -> Option<VerifiedPeer> {
         let meta = self.peer(ip)?;
@@ -324,6 +336,72 @@ pub fn folder_id(s: &ShareCfg) -> Option<(u32, u32, u32)> {
     Some((s.volume_serial?, s.file_index_high?, s.file_index_low?))
 }
 
+fn needs_credential_lookup(p: &PeerView, cfg: &Config, full: bool) -> bool {
+    if p.in_tailnet {
+        full && !p.ipv6_only
+    } else {
+        cfg.mounts.iter().any(|m| m.ip == p.ip)
+    }
+}
+
+fn apply_credential(p: &mut PeerView, tailnet: &str, cfg: &Config, info: smb::CredInfo) {
+    p.cred_check_failed = info.error.is_some();
+    p.has_cred = info.exists;
+    let owned = p.in_tailnet
+        && !p.id.is_empty()
+        && !tailnet.is_empty()
+        && info.username.as_deref().is_some_and(|user| {
+            !user.trim().is_empty()
+                && cfg.credentials.iter().any(|meta| {
+                    meta.ip == p.ip
+                        && meta.peer_id == p.id
+                        && meta.tailnet_id == tailnet
+                        && same(user, &meta.username)
+                })
+        });
+    p.cred_foreign = info.exists && !owned;
+    p.saved_user = if !info.exists || p.cred_foreign || p.cred_check_failed {
+        None
+    } else {
+        info.username
+    };
+}
+
+fn recovered_share(
+    pending: &config::PendingShareCfg,
+    live: &[smb::LocalShareInfo],
+    inspect: impl FnOnce(&std::path::Path) -> Result<validate::FolderIdentity, String>,
+) -> Option<ShareCfg> {
+    let path = live
+        .iter()
+        .find(|s| same(&s.name, &pending.name))?
+        .path
+        .as_deref()?;
+    if path != pending.path {
+        return None;
+    }
+    let id = inspect(std::path::Path::new(path)).ok()?;
+    if id.canonical_path != std::path::Path::new(path)
+        || id.volume_serial != pending.volume_serial?
+        || id.file_index_high != pending.file_index_high?
+        || id.file_index_low != pending.file_index_low?
+    {
+        return None;
+    }
+    Some(ShareCfg {
+        name: pending.name.clone(),
+        path: pending.path.clone(),
+        read_only: pending.read_only,
+        managed: true,
+        volume_serial: pending.volume_serial,
+        file_index_high: pending.file_index_high,
+        file_index_low: pending.file_index_low,
+        exposure: None,
+        other_writers: false,
+        acl_verified: false,
+    })
+}
+
 fn local_view(info: smb::LocalShareInfo, cfg: &Config) -> LocalShareView {
     let saved = cfg
         .shares
@@ -419,6 +497,8 @@ fn invalidate_peers(next: &mut Snapshot) {
         p.smb_probe_state = "unknown".into();
         p.saved_user = None;
         p.has_cred = false;
+        p.cred_foreign = false;
+        p.cred_check_failed = false;
         p.mounts.clear();
     }
 }
@@ -459,6 +539,7 @@ impl Engine {
             autostart: start == "registered",
             autostart_status: start,
             persistence_warning: report.warning.map(Notice::Text),
+            firewall_cleanup_pending: report.config.firewall_cleanup_pending,
             ..Default::default()
         };
         Self {
@@ -643,10 +724,141 @@ impl Engine {
         *generation = generation.wrapping_add(1);
         Ok(())
     }
+    pub fn record_credential_meta(
+        &self,
+        ip: &str,
+        id: &PeerIdentity,
+        username: &str,
+    ) -> Result<(), String> {
+        let _write = lock_safe(&self.write_gate);
+        let mut cfg = lock_safe(&self.cfg).clone();
+        cfg.credentials.retain(|c| c.ip != ip);
+        cfg.credentials.push(config::CredMetaCfg {
+            ip: ip.into(),
+            tailnet_id: id.meta.tailnet_id.clone(),
+            peer_id: id.meta.id.clone(),
+            username: username
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(128)
+                .collect(),
+        });
+        self.commit(cfg, ip)
+    }
+
+    pub fn remove_credential_meta(&self, ip: &str) -> Result<(), String> {
+        let _write = lock_safe(&self.write_gate);
+        let mut cfg = lock_safe(&self.cfg).clone();
+        cfg.credentials.retain(|c| c.ip != ip);
+        self.commit(cfg, ip)
+    }
+
+    pub fn set_firewall_cleanup_pending(&self, pending: bool) -> Result<(), String> {
+        self.persist_cleanup(pending, config::save)
+    }
+
+    fn persist_cleanup(
+        &self,
+        pending: bool,
+        save: impl FnOnce(&Config) -> Result<(), Msg>,
+    ) -> Result<(), String> {
+        let _write = lock_safe(&self.write_gate);
+        let mut cfg = lock_safe(&self.cfg).clone();
+        cfg.firewall_cleanup_pending = pending;
+        let result = self.commit_with(cfg, "local-shares", save);
+        // Keep a live warning even if persisting a failed cleanup also failed.
+        if result.is_ok() || pending {
+            self.update(|s| s.firewall_cleanup_pending = pending);
+        }
+        result
+    }
+
+    pub fn has_pending_share(&self) -> bool {
+        lock_safe(&self.cfg).pending_share.is_some()
+    }
+
+    pub fn set_pending_share(
+        &self,
+        pending: Option<config::PendingShareCfg>,
+    ) -> Result<(), String> {
+        self.persist_pending_share(pending, config::save)
+    }
+
+    fn persist_pending_share(
+        &self,
+        pending: Option<config::PendingShareCfg>,
+        save: impl FnOnce(&Config) -> Result<(), Msg>,
+    ) -> Result<(), String> {
+        let _write = lock_safe(&self.write_gate);
+        let mut cfg = lock_safe(&self.cfg).clone();
+        if pending.is_some() && cfg.pending_share.is_some() {
+            return Err(tr(Msg::SharePending).into());
+        }
+        cfg.pending_share = pending;
+        self.commit_with(cfg, "local-shares", save)
+    }
+
+    pub fn pending_share_is_live(&self, live: &[smb::LocalShareInfo]) -> bool {
+        lock_safe(&self.cfg)
+            .pending_share
+            .as_ref()
+            .is_some_and(|p| {
+                live.iter().any(|s| {
+                    same(&p.name, &s.name)
+                        && s.path.as_deref().is_none_or(|path| same(path, &p.path))
+                })
+            })
+    }
+
+    pub fn has_any_managed_shares(&self, live: &[smb::LocalShareInfo]) -> bool {
+        self.pending_share_is_live(live)
+            || lock_safe(&self.cfg)
+                .shares
+                .iter()
+                .any(|s| s.managed && live.iter().any(|os| same(&s.name, &os.name)))
+    }
+
+    fn recover_pending_share(
+        &self,
+        expected: &config::PendingShareCfg,
+        live: &[smb::LocalShareInfo],
+    ) {
+        // A refresh may overlap the original elevated operation. Never adopt it mid-flight.
+        let Ok(_share) = crate::SHARE_OP_LOCK.try_lock() else {
+            return;
+        };
+        let record = recovered_share(expected, live, validate::inspect_folder_identity);
+        // Only a complete enumeration begun after the writer exited can confirm absence.
+        // A matching name with an unverified path or folder ID remains unresolved.
+        if record.is_none() && live.iter().any(|s| same(&s.name, &expected.name)) {
+            return;
+        }
+        let _write = lock_safe(&self.write_gate);
+        let mut cfg = lock_safe(&self.cfg).clone();
+        if cfg.pending_share.as_ref() != Some(expected) {
+            return;
+        }
+        if let Some(record) = record {
+            cfg.shares.retain(|s| !same(&s.name, &record.name));
+            cfg.shares.push(record);
+        }
+        cfg.pending_share = None;
+        // A successful commit invalidates this refresh and schedules a fresh snapshot.
+        let _ = self.commit(cfg, "local-shares");
+    }
+
     pub fn record_share(&self, name: &str, share: Option<ShareCfg>) -> Result<(), String> {
         let _write = lock_safe(&self.write_gate);
         let mut cfg = lock_safe(&self.cfg).clone();
         cfg.shares.retain(|s| !same(&s.name, name));
+        // Publish the managed record and retire its journal entry in one durable write.
+        if cfg
+            .pending_share
+            .as_ref()
+            .is_some_and(|p| same(&p.name, name))
+        {
+            cfg.pending_share = None;
+        }
         cfg.shares.extend(share);
         self.commit(cfg, "local-shares")
     }
@@ -662,6 +874,9 @@ impl Engine {
         excluding_name: &str,
         live: &[smb::LocalShareInfo],
     ) -> bool {
+        if self.pending_share_is_live(live) {
+            return true;
+        }
         let cfg = lock_safe(&self.cfg);
         cfg.shares.iter().any(|s| {
             s.managed
@@ -718,6 +933,10 @@ impl Engine {
             return Some(next);
         }
         let inspect = full || next.phase == "initializing";
+        let pending = cfg
+            .pending_share
+            .as_ref()
+            .filter(|_| inspect && crate::share_writer_idle());
         let local_deadline = Instant::now() + Duration::from_secs(5);
         let local = if inspect {
             self.observations
@@ -740,7 +959,6 @@ impl Engine {
                 next.tailnet_id = t.tailnet_id;
                 next.peers = t.peers.into_iter().map(peer_view).collect();
                 next.last_observed_at = now_ms();
-                self.observe_peers(&mut next.peers, &previous, &active, full);
                 true
             }
             Err(error) => {
@@ -754,6 +972,17 @@ impl Engine {
                 false
             }
         };
+        for m in &cfg.mounts {
+            mount_peer(&mut next.peers, m);
+        }
+        self.observe_peers(
+            &mut next.peers,
+            &previous,
+            &active,
+            full,
+            &cfg,
+            &next.tailnet_id,
+        );
         self.observe_mounts(
             &mut next.peers,
             &previous,
@@ -764,6 +993,9 @@ impl Engine {
         );
         if inspect {
             if let Some((items, start)) = receive_before(local, local_deadline) {
+                if let (Some(pending), Ok(live)) = (pending, &items) {
+                    self.recover_pending_share(pending, live);
+                }
                 observe_local(&mut next, &cfg, items, true);
                 next.autostart_status = start;
                 next.autostart = next.autostart_status == "registered";
@@ -778,6 +1010,7 @@ impl Engine {
         next.phase = "ready".into();
         let snap = self.update(|s| {
             next.pinned = s.pinned;
+            next.firewall_cleanup_pending = s.firewall_cleanup_pending;
             next.persistence_warning = s.persistence_warning;
             *s = next;
         });
@@ -791,24 +1024,33 @@ impl Engine {
         previous: &[PeerView],
         active: &HashSet<&str>,
         full: bool,
+        cfg: &Config,
+        tailnet: &str,
     ) {
         let deadline = Instant::now() + Duration::from_secs(4);
         let ips: Vec<_> = peers
             .iter()
             .filter(|p| {
-                p.online && self.is_verified_peer(&p.ip) && (full || active.contains(p.ip.as_str()))
+                p.in_tailnet
+                    && p.online
+                    && self.is_verified_peer(&p.ip)
+                    && (full || active.contains(p.ip.as_str()))
             })
             .map(|p| p.ip.clone())
             .collect();
         let probes = self
             .observations
             .submit("probe".into(), deadline, move || smb::probe_many(&ips));
-        let credentials = if full {
-            let targets: Vec<_> = peers
-                .iter()
-                .filter(|p| self.is_verified_peer(&p.ip))
-                .map(|p| p.ip.clone())
-                .collect();
+        // A saved mapping permits a local credential lookup, never a network probe.
+        let targets: Vec<_> = peers
+            .iter()
+            .filter(|p| {
+                needs_credential_lookup(p, cfg, full)
+                    && (!p.in_tailnet || self.is_verified_peer(&p.ip))
+            })
+            .map(|p| p.ip.clone())
+            .collect();
+        let credentials = if !targets.is_empty() {
             self.observations.submit("creds".into(), deadline, move || {
                 targets
                     .into_iter()
@@ -826,25 +1068,25 @@ impl Engine {
         let mut creds = receive_before(credentials, deadline).unwrap_or_default();
         let old: HashMap<_, _> = previous.iter().map(|p| (p.ip.as_str(), p)).collect();
         for p in peers {
-            if !self.is_verified_peer(&p.ip) {
-                if !p.ipv6_only {
-                    p.in_tailnet = false;
-                    p.online = false;
-                }
-                continue;
-            }
-            if let Some(open) = probes.get(&p.ip) {
+            if !p.ipv6_only && !self.is_verified_peer(&p.ip) {
+                p.in_tailnet = false;
+                p.online = false;
+            } else if let Some(open) = probes.get(&p.ip) {
                 p.smb = *open;
                 p.smb_probe_state = if *open { "open" } else { "closed" }.into();
             }
             if let Some(cred) = creds.remove(&p.ip) {
-                p.has_cred = cred.exists;
-                p.saved_user = cred.username;
-            } else if !full {
-                if let Some(prev) = old.get(p.ip.as_str()).filter(|o| o.id == p.id) {
-                    p.has_cred = prev.has_cred;
-                    p.saved_user = prev.saved_user.clone();
-                }
+                apply_credential(p, tailnet, cfg, cred);
+            } else if needs_credential_lookup(p, cfg, full) {
+                p.cred_check_failed = true;
+            } else if let Some(prev) = old
+                .get(p.ip.as_str())
+                .filter(|o| p.in_tailnet && o.in_tailnet && o.id == p.id)
+            {
+                p.has_cred = prev.has_cred;
+                p.cred_foreign = prev.cred_foreign;
+                p.cred_check_failed = prev.cred_check_failed;
+                p.saved_user = prev.saved_user.clone();
             }
         }
     }
@@ -1002,10 +1244,8 @@ impl Engine {
                             let identity = self
                                 .verified_identity(&m.ip)
                                 .filter(|id| id.meta.matches(m))?;
-                            let result = smb::mount(&m.letter, &m.ip, &m.share);
-                            if !self.matches_identity(&m.ip, &identity)
-                                || !self.still_current(m, generation)
-                            {
+                            let result = self.mount_verified(m, &identity).ok()?;
+                            if !self.still_current(m, generation) {
                                 return None;
                             }
                             if Instant::now() >= deadline {
@@ -1216,16 +1456,28 @@ impl Engine {
         Ok(())
     }
 
+    fn mount_verified(
+        &self,
+        m: &MountCfg,
+        identity: &PeerIdentity,
+    ) -> Result<Result<(), u32>, String> {
+        let result = smb::mount(&m.letter, &m.ip, &m.share);
+        if !self.matches_identity(&m.ip, identity) {
+            // Only roll back a successful new mapping that still points to our UNC.
+            if result.is_ok() && mapped(m) == Ok(true) {
+                let _ = smb::unmount(&m.letter, false);
+            }
+            return Err(tr(Msg::Unverified).into());
+        }
+        Ok(result)
+    }
+
     fn mount_checked(&self, m: &MountCfg) -> Result<(), String> {
         let identity = self
             .verified_identity(&m.ip)
             .filter(|p| p.meta.matches(m))
             .ok_or(tr(Msg::Unverified))?;
-        let result = smb::mount(&m.letter, &m.ip, &m.share);
-        if !self.matches_identity(&m.ip, &identity) {
-            return Err(tr(Msg::Unverified).into());
-        }
-        result.map_err(|code| {
+        self.mount_verified(m, &identity)?.map_err(|code| {
             lock_safe(&self.retries)
                 .entry((m.ip.clone(), validate::share_key(&m.share)))
                 .or_default()
@@ -1354,6 +1606,11 @@ impl Engine {
         }
         let clear = smb::clear_credential(ip, force);
         out.cred_deleted = clear.cred_deleted;
+        if clear.cred_deleted || clear.cred_not_found {
+            if let Err(message) = self.remove_credential_meta(ip) {
+                out.warnings.push(message);
+            }
+        }
         if let Some(code) = clear.cred_error {
             out.warnings
                 .push(i18n::windows_error(Msg::DeleteCredential, code));
@@ -1537,6 +1794,178 @@ mod tests {
             Retry::default(),
         );
         (e, saved)
+    }
+
+    #[test]
+    fn login_rejects_stale_ui_selection_before_connecting() {
+        let (e, m) = saved_mount_with_offline_peer();
+        lock_safe(&e.network).peers.get_mut(&m.ip).unwrap().online = true;
+        let selected =
+            |peer, net| crate::login_selection(e.verified_identity(&m.ip), peer, net).is_some();
+        assert!(selected(Some("pc"), Some("net")));
+        assert!(selected(None, None));
+        assert!(!selected(Some("old"), Some("net")));
+        assert!(!selected(Some("pc"), Some("other")));
+        assert!(!selected(None, Some("")));
+        assert!(!selected(Some("old"), None));
+    }
+
+    #[test]
+    fn credential_requires_matching_device_network_and_username() {
+        let mut p = PeerView {
+            in_tailnet: true,
+            id: "pc".into(),
+            ip: "100.64.0.8".into(),
+            ..Default::default()
+        };
+        let mut cfg = Config::default();
+        let info = smb::CredInfo {
+            exists: true,
+            username: Some("Alex".into()),
+            error: None,
+        };
+        apply_credential(&mut p, "net", &cfg, info.clone());
+        assert!(p.cred_foreign && p.saved_user.is_none());
+        cfg.credentials.push(config::CredMetaCfg {
+            ip: p.ip.clone(),
+            tailnet_id: "net".into(),
+            peer_id: "pc".into(),
+            username: "Alex".into(),
+        });
+        apply_credential(&mut p, "net", &cfg, info.clone());
+        assert!(!p.cred_foreign && p.saved_user == info.username);
+        for user in [Some("aLEX"), Some("Other"), Some(""), Some("  "), None] {
+            let mut changed = info.clone();
+            changed.username = user.map(str::to_owned);
+            apply_credential(&mut p, "net", &cfg, changed);
+            assert!(p.has_cred);
+            assert_eq!(p.cred_foreign, user != Some("aLEX"));
+            assert_eq!(p.saved_user.as_deref(), user.filter(|_| !p.cred_foreign));
+        }
+        apply_credential(&mut p, "other", &cfg, info.clone());
+        assert!(p.cred_foreign && p.saved_user.is_none());
+        p.id = "new".into();
+        apply_credential(&mut p, "net", &cfg, info);
+        assert!(p.cred_foreign && p.saved_user.is_none());
+        apply_credential(
+            &mut p,
+            "net",
+            &cfg,
+            smb::CredInfo {
+                exists: false,
+                username: None,
+                error: Some(5),
+            },
+        );
+        assert!(p.cred_check_failed && !p.cred_foreign && !p.has_cred);
+    }
+
+    #[test]
+    fn saved_mount_outside_tailnet_checks_credentials_without_trusting_old_identity() {
+        let (e, m) = saved_mount_with_offline_peer();
+        let mut cfg = lock_safe(&e.cfg).clone();
+        cfg.credentials.push(config::CredMetaCfg {
+            ip: m.ip.clone(),
+            peer_id: m.peer_id.clone(),
+            tailnet_id: m.tailnet_id.clone(),
+            username: "Alex".into(),
+        });
+        let mut peers = Vec::new();
+        let p = mount_peer(&mut peers, &m);
+        assert!(!p.in_tailnet && !p.online);
+        assert!(needs_credential_lookup(p, &cfg, true));
+        assert!(needs_credential_lookup(p, &cfg, false));
+        apply_credential(
+            p,
+            &m.tailnet_id,
+            &cfg,
+            smb::CredInfo {
+                exists: true,
+                username: Some("Alex".into()),
+                error: None,
+            },
+        );
+        assert!(p.has_cred && p.cred_foreign && p.saved_user.is_none());
+        cfg.mounts.clear();
+        assert!(!needs_credential_lookup(p, &cfg, true));
+    }
+
+    #[test]
+    fn pending_share_requires_matching_name_path_and_complete_identity() {
+        let mut p = config::PendingShareCfg {
+            name: "Docs".into(),
+            path: r"D:\Docs".into(),
+            read_only: true,
+            volume_serial: Some(1),
+            file_index_high: Some(2),
+            file_index_low: Some(3),
+        };
+        let mut live = [smb::LocalShareInfo {
+            name: "docs".into(),
+            path: Some(p.path.clone()),
+            read_only: None,
+            acl_verified: false,
+            other_writers: false,
+        }];
+        let inspect = |path: &std::path::Path| {
+            Ok(validate::FolderIdentity {
+                canonical_path: path.into(),
+                volume_serial: 1,
+                file_index_high: 2,
+                file_index_low: 3,
+            })
+        };
+        let (e, _) = saved_mount_with_offline_peer();
+        lock_safe(&e.cfg).pending_share = Some(p.clone());
+        assert!(e.has_any_managed_shares(&live));
+        assert!(!e.has_any_managed_shares(&[]));
+        let other = config::PendingShareCfg {
+            name: "Other".into(),
+            ..p.clone()
+        };
+        assert!(e
+            .persist_pending_share(Some(other), |_| panic!("unexpected overwrite"))
+            .is_err());
+        assert_eq!(lock_safe(&e.cfg).pending_share.as_ref(), Some(&p));
+        let record = recovered_share(&p, &live, inspect).unwrap();
+        assert!(record.managed && record.read_only && !record.acl_verified);
+        assert_eq!(folder_id(&record), Some((1, 2, 3)));
+        assert!(recovered_share(&p, &[], inspect).is_none());
+        live[0].name = "Other".into();
+        assert!(recovered_share(&p, &live, inspect).is_none());
+        live[0].name = "Docs".into();
+        live[0].path = Some(r"D:\Other".into());
+        assert!(recovered_share(&p, &live, inspect).is_none());
+        live[0].path = None;
+        assert!(recovered_share(&p, &live, inspect).is_none());
+        live[0].path = Some(p.path.clone());
+        p.file_index_low = Some(4);
+        assert!(recovered_share(&p, &live, inspect).is_none());
+        p.file_index_low = None;
+        assert!(recovered_share(&p, &live, inspect).is_none());
+    }
+
+    #[test]
+    fn cleanup_warning_survives_restart_and_failed_clear() {
+        let (e, _) = saved_mount_with_offline_peer();
+        e.persist_cleanup(true, |cfg| {
+            assert!(cfg.firewall_cleanup_pending);
+            Ok(())
+        })
+        .unwrap();
+        let restored = Engine::from_report(config::LoadReport {
+            config: lock_safe(&e.cfg).clone(),
+            warning: None,
+            save_blocked: false,
+        });
+        assert!(restored.snapshot().firewall_cleanup_pending);
+        assert!(restored
+            .persist_cleanup(false, |_| Err(Msg::SaveSettings))
+            .is_err());
+        assert!(restored.snapshot().firewall_cleanup_pending);
+        restored.persist_cleanup(false, |_| Ok(())).unwrap();
+        assert!(!restored.snapshot().firewall_cleanup_pending);
+        assert!(!lock_safe(&restored.cfg).firewall_cleanup_pending);
     }
 
     #[test]

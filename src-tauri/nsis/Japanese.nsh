@@ -33,4 +33,4 @@ LangString webview2DownloadSuccess ${LANG_JAPANESE} "WebView2 インストーラ
 LangString webview2Downloading ${LANG_JAPANESE} "WebView2 インストーラーをダウンロードしています…"
 LangString webview2InstallError ${LANG_JAPANESE} "WebView2 のインストールに失敗しました（終了コード $1）。"
 LangString webview2InstallSuccess ${LANG_JAPANESE} "WebView2 のインストールが完了しました。"
-LangString deleteAppData ${LANG_JAPANESE} "WebView データ（キャッシュを含む）とインストール設定を削除する"
+LangString deleteAppData ${LANG_JAPANESE} "WebView データとインストール設定を削除$\r$\nWindows 共有フォルダー、保存済み資格情報、ドライブ設定は保持"

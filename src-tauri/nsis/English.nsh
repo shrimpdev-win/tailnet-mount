@@ -33,4 +33,4 @@ LangString webview2DownloadSuccess ${LANG_ENGLISH} "Downloaded the WebView2 inst
 LangString webview2Downloading ${LANG_ENGLISH} "Downloading the WebView2 installer…"
 LangString webview2InstallError ${LANG_ENGLISH} "WebView2 installation failed (exit code $1)."
 LangString webview2InstallSuccess ${LANG_ENGLISH} "WebView2 installed successfully."
-LangString deleteAppData ${LANG_ENGLISH} "Remove WebView data (including cache) and installer settings"
+LangString deleteAppData ${LANG_ENGLISH} "Delete WebView data and installer settings.$\r$\nWindows shares, saved credentials and drive settings remain."

@@ -40,6 +40,8 @@ pub struct CurrentUser {
 pub enum ShareError {
     Cancelled,
     Timeout,
+    ExposureConfirmRequired { exposure: String },
+    OpenFilesConfirmRequired { count: Option<u32> },
     Failed(String),
 }
 
@@ -224,6 +226,8 @@ struct ElevatedPayload<'a> {
     result_path: &'a str,
     read_only: bool,
     remove_firewall: bool,
+    allow_broader: bool,
+    force_open_files: bool,
     rule_name: &'static str,
 }
 
@@ -240,6 +244,7 @@ struct ElevatedResult {
     other_writers: bool,
     share_exists: bool,
     firewall_removed: bool,
+    open_files_count: Option<u32>,
 }
 
 const LAUNCHER: &str = r#"
@@ -285,6 +290,7 @@ $newRule = $false
 $created = $false
 $restore = $null
 
+# include add,mode,remove
 function Find-Share {
     $s = @(Get-SmbShare -ErrorAction Stop | Where-Object { $_.Name -eq $req.name })
     if ($s.Count -gt 1 -or ($s.Count -and ($s[0].Special -or $s[0].ShareType -ne 'FileSystemDirectory'))) { throw 'scope' }
@@ -298,6 +304,7 @@ function Assert-Path {
         $dir = $dir.Parent
     }
 }
+# include all
 function Find-Rule {
     Get-NetFirewallRule -PolicyStore PersistentStore -ErrorAction Stop | Where-Object { $_.Name -eq $rule }
 }
@@ -398,6 +405,12 @@ function Confirm-Rights($restoring=$false) {
 # include all
 try {
     if ($req.ruleName -ne $rule) { throw 'request' }
+# include cleanup_firewall
+    if ($req.operation -ne 'cleanup_firewall' -or !$req.removeFirewall) { throw 'request' }
+    $r.code = 'cleanup'
+    Remove-OwnedRule
+    $r.firewallRemoved = $true
+# include add,mode,remove
     $r.code = 'lookup'
     $share = Find-Share
     if ($req.operation -eq 'remove') {
@@ -406,6 +419,26 @@ try {
         if ($share) {
             if (!$req.path -or $share.Path -ne $req.path) { throw 'path' }
             Assert-Path
+            if (!$req.forceOpenFiles) {
+                $cnt = $null
+                try {
+                    $root = [IO.Path]::GetFullPath($share.Path).TrimEnd('\')
+                    $prefix = $root + '\'
+                    $cnt = @(Get-SmbOpenFile -ErrorAction Stop | Where-Object {
+                        $raw = [string]$_.Path
+                        if ($raw.StartsWith('\\?\')) { $raw = $raw.Substring(4) }
+                        if ($raw -notmatch '^[a-z]:[\\/]') { throw 'path' }
+                        $path = [IO.Path]::GetFullPath($raw).TrimEnd('\')
+                        $path.Equals($root,[StringComparison]::OrdinalIgnoreCase) -or $path.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)
+                    }).Count
+                } catch { $cnt = $null }
+                if ($null -eq $cnt -or $cnt -gt 0) {
+                    $r.ok = $false
+                    $r.code = 'open_files'
+                    $r.openFilesCount = $cnt
+                    throw 'confirm'
+                }
+            }
             Remove-SmbShare -Name $req.name -Force -ErrorAction Stop
         }
         $r.shareExists = $null -ne (Find-Share)
@@ -414,7 +447,7 @@ try {
             $r.code = 'cleanup'
             try { Remove-OwnedRule; $r.firewallRemoved = $true } catch { $r.firewallRemoved = $false }
         }
-# include all
+# include add,mode,remove
     } else {
 # include add,mode
         $r.code = 'account'
@@ -440,6 +473,11 @@ try {
                 $newRule = $true
             } elseif ($existing.Count -eq 1) { Assert-Rule $existing[0] } else { throw 'rule' }
             $r.exposure = Get-Exposure
+            if (!$req.allowBroader -and $r.exposure -ne 'tailnet_only') {
+                $r.ok = $false
+                $r.code = 'exposure_confirm'
+                throw 'confirm'
+            }
             $r.code = 'path'
             Assert-Path
             $r.code = 'create'
@@ -453,6 +491,11 @@ try {
         } elseif ($req.operation -eq 'mode') {
 # include mode
             try { $r.exposure = Get-Exposure } catch { $r.exposure = 'unknown' }
+            if (!$req.readOnly -and !$req.allowBroader -and $r.exposure -ne 'tailnet_only') {
+                $r.ok = $false
+                $r.code = 'exposure_confirm'
+                throw 'confirm'
+            }
             $r.code = 'path'
             $share = Find-Share
             if (!$share -or $share.Path -ne $req.path) { throw 'path' }
@@ -472,8 +515,9 @@ try {
         } else { throw 'operation' }
         $r.code = 'verify'
         Confirm-Rights
-# include all
+# include add,mode,remove
     }
+# include all
     $r.ok = $true
     $r.code = if ($req.removeFirewall -and !$r.firewallRemoved) { 'cleanup' } else { 'ok' }
 } catch {
@@ -730,18 +774,26 @@ fn reconcile_timeout() -> Result<(), ShareError> {
     Ok(())
 }
 
+#[derive(Default)]
+struct ShareOptions {
+    read_only: bool,
+    remove_firewall: bool,
+    allow_broader: bool,
+    force_open_files: bool,
+}
+
 fn run(
     operation: &str,
     name: &str,
     path: &str,
     self_tailnet_ip: &str,
-    read_only: bool,
-    remove_firewall: bool,
+    options: ShareOptions,
 ) -> Result<ShareOutcome, ShareError> {
-    if !validate::is_valid_share_name(name) {
+    let cleanup = operation == "cleanup_firewall";
+    if !cleanup && !validate::is_valid_share_name(name) {
         return Err(failure(tr(Msg::CheckShare)));
     }
-    let removing = operation == "remove";
+    let removing = operation == "remove" || cleanup;
     if !removing && !validate::is_tailscale_ip(self_tailnet_ip) {
         return Err(safe_error("tunnel"));
     }
@@ -760,8 +812,10 @@ fn run(
             .path
             .to_str()
             .ok_or_else(|| failure(tr(Msg::ResultError)))?,
-        read_only,
-        remove_firewall,
+        read_only: options.read_only,
+        remove_firewall: options.remove_firewall,
+        allow_broader: options.allow_broader,
+        force_open_files: options.force_open_files,
         rule_name: FW_RULE_NAME,
     };
     if let Err(err) = launch(&req) {
@@ -771,7 +825,9 @@ fn run(
         return Err(err);
     }
     let outcome = checked_outcome(&req, result.read()?)?;
-    verify_local_state(&req, &outcome)?;
+    if !cleanup {
+        verify_local_state(&req, &outcome)?;
+    }
     Ok(outcome)
 }
 
@@ -782,8 +838,44 @@ fn checked_outcome(
     if r.request_id != req.request_id {
         return Err(failure(tr(Msg::ResultError)));
     }
-    let removing = req.operation == "remove";
-    let partial = removing
+    let cleanup = req.operation == "cleanup_firewall";
+    let removing = req.operation == "remove" || cleanup;
+    if cleanup
+        && (!req.remove_firewall
+            || !req.name.is_empty()
+            || !req.path.is_empty()
+            || r.read_only.is_some()
+            || r.other_writers
+            || r.exposure != "unknown")
+    {
+        return Err(failure(tr(Msg::ResultError)));
+    }
+    if !r.ok && !r.firewall_removed && r.read_only.is_none() && !r.share_exists {
+        match r.code.as_str() {
+            "exposure_confirm"
+                if !req.allow_broader
+                    && (req.operation == "add" || (req.operation == "mode" && !req.read_only))
+                    && matches!(r.exposure.as_str(), "broader_firewall" | "unknown")
+                    && r.open_files_count.is_none() =>
+            {
+                return Err(ShareError::ExposureConfirmRequired {
+                    exposure: r.exposure,
+                });
+            }
+            "open_files"
+                if req.operation == "remove"
+                    && !req.path.is_empty()
+                    && !req.force_open_files
+                    && r.open_files_count != Some(0) =>
+            {
+                return Err(ShareError::OpenFilesConfirmRequired {
+                    count: r.open_files_count,
+                });
+            }
+            _ => {}
+        }
+    }
+    let partial = req.operation == "remove"
         && req.remove_firewall
         && !r.share_exists
         && !r.firewall_removed
@@ -791,7 +883,11 @@ fn checked_outcome(
     if !r.ok && !partial {
         return Err(safe_error(&r.code));
     }
-    if (!partial && r.code != "ok")
+    if r.open_files_count.is_some()
+        || (!partial && r.code != "ok")
+        || (!req.allow_broader
+            && (req.operation == "add" || (req.operation == "mode" && !req.read_only))
+            && r.exposure != "tailnet_only")
         || r.share_exists == removing
         || (!partial && r.firewall_removed != req.remove_firewall)
         || (!removing
@@ -876,6 +972,7 @@ pub fn add(
     identity: &validate::FolderIdentity,
     self_tailnet_ip: &str,
     read_only: bool,
+    allow_broader_firewall: bool,
 ) -> Result<ShareOutcome, ShareError> {
     let path = &identity.canonical_path;
     if !validate::local_drive(path) {
@@ -890,8 +987,11 @@ pub fn add(
         name,
         path.to_str().ok_or_else(|| safe_error("path"))?,
         self_tailnet_ip,
-        read_only,
-        false,
+        ShareOptions {
+            read_only,
+            allow_broader: allow_broader_firewall,
+            ..Default::default()
+        },
     )
 }
 
@@ -901,6 +1001,7 @@ pub fn set_read_only(
     expected_id: Option<(u32, u32, u32)>,
     self_tailnet_ip: &str,
     read_only: bool,
+    allow_broader_firewall: bool,
 ) -> Result<ShareOutcome, ShareError> {
     let identity =
         validate::inspect_folder_identity(Path::new(expected_path)).map_err(ShareError::Failed)?;
@@ -911,25 +1012,29 @@ pub fn set_read_only(
         name,
         expected_path,
         self_tailnet_ip,
-        read_only,
-        false,
+        ShareOptions {
+            read_only,
+            allow_broader: allow_broader_firewall,
+            ..Default::default()
+        },
     )
 }
 
 pub fn remove(
     name: &str,
     expected_path: Option<&str>,
+    expected_id: Option<(u32, u32, u32)>,
     remove_firewall: bool,
+    force_open_files: bool,
 ) -> Result<ShareOutcome, ShareError> {
     // 경로가 없으면 승격 측도 기존 공유를 삭제할 수 없고 잔여 규칙만 정리한다.
     let _lock = expected_path
         .map(|path| {
             let identity =
                 validate::inspect_folder_identity(Path::new(path)).map_err(ShareError::Failed)?;
-            if identity.canonical_path != Path::new(path) {
-                return Err(safe_error("path"));
-            }
-            lock_identity(&identity)
+            let lock = lock_identity(&identity)?;
+            check_expected(&identity, path, expected_id)?;
+            Ok::<_, ShareError>(lock)
         })
         .transpose()?;
     run(
@@ -937,8 +1042,24 @@ pub fn remove(
         name,
         expected_path.unwrap_or_default(),
         "",
-        false,
-        remove_firewall,
+        ShareOptions {
+            remove_firewall,
+            force_open_files,
+            ..Default::default()
+        },
+    )
+}
+
+pub fn cleanup_firewall_only() -> Result<ShareOutcome, ShareError> {
+    run(
+        "cleanup_firewall",
+        "",
+        "",
+        "",
+        ShareOptions {
+            remove_firewall: true,
+            ..Default::default()
+        },
     )
 }
 
@@ -969,6 +1090,8 @@ mod tests {
             result_path: marker,
             read_only: true,
             remove_firewall: false,
+            allow_broader: false,
+            force_open_files: false,
             rule_name: FW_RULE_NAME,
         };
         let b64 = base64(&serde_json::to_vec(&req).unwrap());
@@ -992,8 +1115,10 @@ mod tests {
             account_sid: "S-1-5-18",
             self_tailnet_ip: "100.64.1.2",
             result_path: r"C:\run\result.json",
-            read_only: operation != "remove",
-            remove_firewall: operation == "remove",
+            read_only: matches!(operation, "add" | "mode"),
+            remove_firewall: matches!(operation, "remove" | "cleanup_firewall"),
+            allow_broader: false,
+            force_open_files: false,
             rule_name: FW_RULE_NAME,
         }
     }
@@ -1007,6 +1132,8 @@ mod tests {
             assert_eq!(json["path"], r"D:\Team");
             assert_eq!(json["readOnly"], op != "remove");
             assert_eq!(json["removeFirewall"], op == "remove");
+            assert_eq!(json["allowBroader"], false);
+            assert_eq!(json["forceOpenFiles"], false);
             let path = "한".repeat(260);
             let result_path = "r".repeat(160);
             req.path = &path;
@@ -1024,6 +1151,115 @@ mod tests {
     }
 
     #[test]
+    fn confirmation_precedes_mutations_and_cleanup_is_isolated() {
+        let add = script_for("add");
+        let mode = script_for("mode");
+        let remove = script_for("remove");
+        let cleanup = script_for("cleanup_firewall");
+        for (body, action) in [(&add, "New-SmbShare"), (&mode, "Set-SmbShare")] {
+            let check = body.find("$r.code = 'exposure_confirm'").unwrap();
+            assert!(body.find("$r.exposure = Get-Exposure").unwrap() < check);
+            assert!(check < body.find(action).unwrap());
+            assert!(!body.contains("Get-SmbOpenFile"));
+        }
+        assert!(add.contains("if ($newRule)"));
+        assert!(add.contains("try { Remove-OwnedRule }"));
+        assert!(mode.contains("!$req.readOnly -and !$req.allowBroader"));
+        assert!(remove.contains("if (!$req.forceOpenFiles)"));
+        assert!(remove.contains("Get-SmbOpenFile -ErrorAction Stop"));
+        assert!(remove.contains("$null -eq $cnt -or $cnt -gt 0"));
+        assert!(
+            remove.find("$r.code = 'open_files'").unwrap()
+                < remove.find("Remove-SmbShare").unwrap()
+        );
+        assert!(cleanup.contains("Remove-OwnedRule\n$r.firewallRemoved = $true"));
+        assert!(cleanup.contains("if (Find-Rule) { throw 'cleanup' }"));
+        assert!(!cleanup.contains("SmbShare") && !cleanup.contains("Get-SmbOpenFile"));
+        assert!(!cleanup.contains("New-NetFirewallRule"));
+    }
+
+    fn reply(code: &str, count: Option<u32>) -> ElevatedResult {
+        serde_json::from_value(serde_json::json!({
+            "requestId": "0123456789abcdef0123456789abcdef",
+            "ok": code == "ok", "code": code, "safeMessage": "", "readOnly": null,
+            "exposure": "unknown", "otherWriters": false, "shareExists": false,
+            "firewallRemoved": false, "openFilesCount": count
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn exposure_confirmation_is_bound_to_unapproved_creation_or_write() {
+        for op in ["add", "mode"] {
+            let mut req = sample_request(op);
+            req.read_only = op == "add";
+            for exposure in ["broader_firewall", "unknown"] {
+                let mut r = reply("exposure_confirm", None);
+                r.exposure = exposure.into();
+                assert_eq!(
+                    checked_outcome(&req, r),
+                    Err(ShareError::ExposureConfirmRequired {
+                        exposure: exposure.into()
+                    })
+                );
+            }
+            let mut r = reply("ok", None);
+            r.share_exists = true;
+            r.read_only = Some(req.read_only);
+            assert!(checked_outcome(&req, r).is_err());
+            req.allow_broader = true;
+            assert!(matches!(
+                checked_outcome(&req, reply("exposure_confirm", None)),
+                Err(ShareError::Failed(_))
+            ));
+        }
+        let req = sample_request("mode");
+        assert!(matches!(
+            checked_outcome(&req, reply("exposure_confirm", None)),
+            Err(ShareError::Failed(_))
+        ));
+    }
+
+    #[test]
+    fn open_file_confirmation_distinguishes_unknown_from_zero() {
+        let mut req = sample_request("remove");
+        for count in [None, Some(3u32)] {
+            assert_eq!(
+                checked_outcome(&req, reply("open_files", count)),
+                Err(ShareError::OpenFilesConfirmRequired { count })
+            );
+        }
+        assert!(matches!(
+            checked_outcome(&req, reply("open_files", Some(0))),
+            Err(ShareError::Failed(_))
+        ));
+        req.force_open_files = true;
+        assert!(matches!(
+            checked_outcome(&req, reply("open_files", None)),
+            Err(ShareError::Failed(_))
+        ));
+    }
+
+    #[test]
+    fn cleanup_requires_verified_removal_and_no_share() {
+        let mut req = sample_request("cleanup_firewall");
+        req.name = "";
+        req.path = "";
+        req.self_tailnet_ip = "";
+        assert!(elevated_command(&req).is_ok());
+        assert!(checked_outcome(&req, reply("cleanup", None)).is_err());
+        assert!(checked_outcome(&req, reply("ok", None)).is_err());
+        let mut r = reply("ok", None);
+        r.firewall_removed = true;
+        r.share_exists = true;
+        assert!(checked_outcome(&req, r).is_err());
+        let mut r = reply("ok", None);
+        r.firewall_removed = true;
+        let result = checked_outcome(&req, r).unwrap();
+        assert!(result.firewall_removed && !result.share_exists && result.clean_path.is_none());
+    }
+
+    #[test]
     fn mismatched_reply_is_rejected_before_accepting_partial_cleanup() {
         let req = sample_request("remove");
         let response = |id: &str| ElevatedResult {
@@ -1036,6 +1272,7 @@ mod tests {
             other_writers: false,
             share_exists: false,
             firewall_removed: false,
+            open_files_count: None,
         };
         assert_eq!(
             checked_outcome(&req, response("other")),
@@ -1059,6 +1296,7 @@ mod tests {
             other_writers,
             share_exists: true,
             firewall_removed: false,
+            open_files_count: None,
         };
         assert!(checked_outcome(&req, reply(false)).is_err());
         let out = checked_outcome(&req, reply(true)).unwrap();

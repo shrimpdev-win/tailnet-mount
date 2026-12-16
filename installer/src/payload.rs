@@ -67,16 +67,26 @@ impl Scratch {
     }
 }
 
+fn cleanup_scratch(mut remove_after: impl FnMut(u64) -> io::Result<()>) -> Option<i32> {
+    // WebView2 may keep the profile locked briefly after the controller closes.
+    let mut last_code = None;
+    for wait in [0, 40, 100, 200, 400, 800] {
+        match remove_after(wait) {
+            Ok(()) => return None,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+            Err(e) => last_code = Some(e.raw_os_error().unwrap_or(-1)),
+        }
+    }
+    last_code
+}
+
 impl Drop for Scratch {
     fn drop(&mut self) {
-        // WebView2 may keep the profile locked briefly after the controller closes.
-        for wait in [0, 40, 100, 200, 400, 800] {
+        if let Some(code) = cleanup_scratch(|wait| {
             std::thread::sleep(Duration::from_millis(wait));
-            match fs::remove_dir_all(&self.0) {
-                Ok(()) => break,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
-                _ => (),
-            }
+            fs::remove_dir_all(&self.0)
+        }) {
+            eprintln!("[setup] temporary directory cleanup failed (OS code {code})");
         }
     }
 }
@@ -115,6 +125,36 @@ pub enum Mode {
     Wizard,
 }
 
+fn configure_nsis(
+    child: &mut Command,
+    mode: Mode,
+    install_dir: impl FnOnce() -> Option<PathBuf>,
+    registered_dir: impl FnOnce() -> io::Result<Option<PathBuf>>,
+) -> Result<(), Failure> {
+    if matches!(mode, Mode::Interactive) {
+        return Ok(());
+    }
+    // Never let unattended installs fall back to a stored, unverified location.
+    let folder = install_dir().ok_or(Failure::Install)?;
+    if matches!(mode, Mode::Silent)
+        && registered_dir()
+            .map_err(|_| Failure::Install)?
+            .is_some_and(|old| !platform::same_install_dir(&old, &folder))
+    {
+        return Err(Failure::Install);
+    }
+    child.arg("/S");
+    if matches!(mode, Mode::Wizard) {
+        // The wizard manages shortcuts itself.
+        child.arg("/NS");
+    }
+    // NSIS requires the unquoted install directory as its final argument.
+    let mut target = std::ffi::OsString::from("/D=");
+    target.push(folder);
+    child.raw_arg(target);
+    Ok(())
+}
+
 pub fn run(mode: Mode, progress: impl Fn(Stage)) -> Result<i32, Failure> {
     progress(Stage::Verify);
     if !HAS_PAYLOAD || !verify(BYTES, PAYLOAD_SHA256) {
@@ -124,20 +164,12 @@ pub fn run(mode: Mode, progress: impl Fn(Stage)) -> Result<i32, Failure> {
     let (path, _guard) = extract(&dir).map_err(|_| Failure::Extract)?;
     let mut child = Command::new(path);
     child.current_dir(&dir.0);
-    match mode {
-        Mode::Silent => {
-            child.arg("/S");
-        }
-        Mode::Interactive => {}
-        Mode::Wizard => {
-            let folder = platform::install_dir().ok_or(Failure::Install)?;
-            let mut target = std::ffi::OsString::from("/D=");
-            target.push(folder);
-            // NSIS requires the unquoted install directory as its final argument.
-            // /NS prevents the default silent-mode desktop shortcut.
-            child.args(["/S", "/NS"]).raw_arg(target);
-        }
-    }
+    configure_nsis(
+        &mut child,
+        mode,
+        platform::install_dir,
+        platform::registered_install_dir,
+    )?;
     progress(Stage::Install);
     child
         .status()
@@ -211,6 +243,105 @@ impl InstallState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cleanup_reports_only_the_final_os_code_after_retries() {
+        let mut waits = Vec::new();
+        let code = cleanup_scratch(|wait| {
+            waits.push(wait);
+            Err(io::Error::from_raw_os_error(if wait == 800 {
+                5
+            } else {
+                32
+            }))
+        });
+        assert_eq!(waits, [0, 40, 100, 200, 400, 800]);
+        assert_eq!(code, Some(5));
+        assert_eq!(
+            cleanup_scratch(|_| Err(io::Error::other("private path"))),
+            Some(-1)
+        );
+    }
+
+    #[test]
+    fn cleanup_is_quiet_after_success_or_disappearance() {
+        for result in [Ok(()), Err(io::ErrorKind::NotFound)] {
+            let code = cleanup_scratch(|wait| match wait {
+                0 => Err(io::ErrorKind::PermissionDenied.into()),
+                40 => result.map_err(io::Error::from),
+                _ => panic!("unexpected retry"),
+            });
+            assert_eq!(code, None);
+        }
+    }
+
+    const STANDARD: &str = r"C:\Users\Test Account\AppData\Local\TailnetMount";
+
+    fn silent_args(previous: io::Result<Option<PathBuf>>) -> Result<Command, Failure> {
+        let mut child = Command::new("setup.exe");
+        configure_nsis(
+            &mut child,
+            Mode::Silent,
+            || Some(STANDARD.into()),
+            || previous,
+        )?;
+        Ok(child)
+    }
+
+    #[test]
+    fn silent_allows_fresh_install() {
+        let child = silent_args(Ok(None)).unwrap();
+        assert!(child.get_args().eq(["/S", &format!("/D={STANDARD}")]));
+    }
+
+    #[test]
+    fn silent_allows_matching_registration_after_normalization() {
+        let previous = r"c:/users/TEST ACCOUNT/AppData/Local/TAILNETMOUNT/";
+        let child = silent_args(Ok(Some(previous.into()))).unwrap();
+        assert!(child.get_args().eq(["/S", &format!("/D={STANDARD}")]));
+    }
+
+    #[test]
+    fn silent_blocks_custom_or_unreadable_registration() {
+        for previous in [
+            Ok(Some(r"D:\Custom\TailnetMount".into())),
+            Ok(Some(format!("{STANDARD}-old").into())),
+            Err(io::ErrorKind::PermissionDenied.into()),
+            Err(io::ErrorKind::InvalidData.into()),
+        ] {
+            assert_eq!(silent_args(previous).unwrap_err(), Failure::Install);
+        }
+    }
+
+    #[test]
+    fn wizard_and_interactive_skip_silent_registration_check() {
+        let mut child = Command::new("setup.exe");
+        for mode in [Mode::Silent, Mode::Wizard] {
+            assert_eq!(
+                configure_nsis(&mut child, mode, || None, || unreachable!()),
+                Err(Failure::Install)
+            );
+        }
+        configure_nsis(
+            &mut child,
+            Mode::Wizard,
+            || Some(STANDARD.into()),
+            || unreachable!(),
+        )
+        .unwrap();
+        assert!(child
+            .get_args()
+            .eq(["/S", "/NS", &format!("/D={STANDARD}")]));
+        let mut interactive = Command::new("setup.exe");
+        configure_nsis(
+            &mut interactive,
+            Mode::Interactive,
+            || None,
+            || unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(interactive.get_args().count(), 0);
+    }
+
     #[test]
     fn start_menu_is_required_and_desktop_is_opt_in() {
         use platform::Shortcut::{Desktop, StartMenu};

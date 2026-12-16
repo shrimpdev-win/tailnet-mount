@@ -129,7 +129,10 @@ main { min-height: 0; }
 .local-section { margin-bottom: 18px; }
 .local-section h2 { display: flex; align-items: center; gap: 6px; }
 .local-section .account { margin-top: 10px; }
-.local-section #local-error { margin-top: 8px; margin-bottom: 0; }
+.local-section .notice { margin-top: 8px; margin-bottom: 0; }
+#cleanup-pending button, .credential-warning { white-space: normal; overflow-wrap: anywhere; }
+.credential-warning { margin-block: 6px; }
+#sheet[role="alertdialog"] #sheet-description { overflow-wrap: anywhere; }
 #drives { margin-top: 8px; display: grid; gap: 6px; }
 .drive { width: 100%; gap: 10px; padding: 9px 12px; text-align: left; }
 .drive:hover:enabled { border-color: var(--accent); }

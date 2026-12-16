@@ -33,4 +33,4 @@ LangString webview2DownloadSuccess ${LANG_KOREAN} "WebView2 설치 파일을 다
 LangString webview2Downloading ${LANG_KOREAN} "WebView2 설치 파일 다운로드 중…"
 LangString webview2InstallError ${LANG_KOREAN} "WebView2 설치 실패 (종료 코드 $1)"
 LangString webview2InstallSuccess ${LANG_KOREAN} "WebView2 설치를 마쳤습니다."
-LangString deleteAppData ${LANG_KOREAN} "WebView 데이터(캐시 포함)와 설치 설정 삭제"
+LangString deleteAppData ${LANG_KOREAN} "WebView 데이터와 설치 설정 삭제$\r$\nWindows 공유 폴더·저장된 자격 증명·드라이브 설정 유지"

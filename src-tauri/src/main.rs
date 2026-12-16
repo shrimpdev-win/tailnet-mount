@@ -44,6 +44,7 @@ static LAST_HIDE: Mutex<Option<Instant>> = Mutex::new(None);
 static FOCUS_GRACE_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
 static SHARE_OP_LOCK: Mutex<()> = Mutex::new(());
 static PICKED: Mutex<Option<validate::FolderIdentity>> = Mutex::new(None);
+static PICK_GENERATION: AtomicUsize = AtomicUsize::new(0);
 
 struct KeepOpenGuard;
 impl KeepOpenGuard {
@@ -213,11 +214,28 @@ fn hide_explicitly(hide: impl FnOnce() -> tauri::Result<()>) {
     *lock_safe(&LAST_HIDE) = Some(Instant::now());
 }
 
+fn reset_selection() {
+    let mut picked = lock_safe(&PICKED);
+    PICK_GENERATION.fetch_add(1, Ordering::SeqCst);
+    *picked = None;
+}
+
+#[tauri::command]
+fn clear_picked_share(_app: AppHandle) {
+    reset_selection();
+}
+
+fn notify_hidden(app: &AppHandle) {
+    reset_selection();
+    let _ = app.emit("window-hidden", ());
+}
+
 fn toggle_flyout(app: &AppHandle) {
     let Some(win) = app.get_webview_window("main") else {
         return;
     };
     if win.is_visible().unwrap_or(false) {
+        notify_hidden(app);
         hide_explicitly(|| win.hide());
     } else if !lock_safe(&LAST_HIDE).is_some_and(|t| t.elapsed() < Duration::from_millis(250)) {
         show_flyout(&win, true);
@@ -325,10 +343,14 @@ struct Applied {
     delayed: bool,
 }
 
-fn applied(app: &AppHandle) -> Applied {
+fn refresh_delayed(app: &AppHandle) -> bool {
     let queue = app.state::<RefreshQueue>();
     let target = queue.request(true);
-    let delayed = queue.wait(target).is_err();
+    queue.wait(target).is_err()
+}
+
+fn applied(app: &AppHandle) -> Applied {
+    let delayed = refresh_delayed(app);
     applied_snapshot(app.state::<SharedEngine>().snapshot(), delayed)
 }
 fn applied_snapshot(mut snapshot: Snapshot, delayed: bool) -> Applied {
@@ -539,10 +561,20 @@ fn login_result(
     }
 }
 
+fn login_selection(
+    identity: Option<engine::PeerIdentity>,
+    peer_id: Option<&str>,
+    tailnet_id: Option<&str>,
+) -> Option<engine::PeerIdentity> {
+    identity.filter(|id| id.matches_selection(peer_id, tailnet_id))
+}
+
 #[tauri::command]
 async fn login(
     app: AppHandle,
     ip: String,
+    peer_id: Option<String>,
+    tailnet_id: Option<String>,
     user: String,
     pass: String,
     remember: bool,
@@ -552,7 +584,11 @@ async fn login(
         let e = app.state::<SharedEngine>();
         let peer = e.peer_gate(&ip);
         let gate = lock_safe(&peer);
-        let Some(identity) = e.verified_identity(&ip) else {
+        let Some(identity) = login_selection(
+            e.verified_identity(&ip),
+            peer_id.as_deref(),
+            tailnet_id.as_deref(),
+        ) else {
             return Ok(LoginResponse::Error {
                 message: tr(Msg::Unverified).into(),
                 code: None,
@@ -574,6 +610,7 @@ async fn login(
         }
         if !e.matches_identity(&ip, &identity) {
             drop(secret);
+            let _ = smb::disconnect_ipc_nonforce(&ip);
             e.clear_session(&ip);
             return Ok(LoginResponse::Error {
                 message: tr(Msg::Unverified).into(),
@@ -591,11 +628,28 @@ async fn login(
             Some(Err(code)) => Some(i18n::windows_error(Msg::LoginSaveFailed, code)),
             _ => None,
         };
-        let page = if e.confirm_session(&ip, &identity) {
-            share_list_for(&e, &ip, &identity)
-        } else {
-            unverified_list()
-        };
+        if saved_cred && e.record_credential_meta(&ip, &identity, &user).is_err() {
+            append_warning(&mut save_warning, tr(Msg::ForeignCredentialWarn));
+        }
+        if !e.confirm_session(&ip, &identity) {
+            let _ = smb::disconnect_ipc_nonforce(&ip);
+            e.clear_session(&ip);
+            app.state::<RefreshQueue>().request(true);
+            let mut message = tr(Msg::Unverified).to_owned();
+            if saved_cred {
+                message.push(' ');
+                message.push_str(tr(Msg::AccountSaved));
+            }
+            if let Some(warning) = save_warning {
+                message.push(' ');
+                message.push_str(&warning);
+            }
+            return Ok(LoginResponse::Error {
+                message,
+                code: None,
+            });
+        }
+        let page = share_list_for(&e, &ip, &identity);
         drop(gate);
         let result = applied(&app);
         if result.delayed {
@@ -715,15 +769,32 @@ async fn logout_peer(
     })
     .await
 }
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenDriveError {
+    message: String,
+    can_copy_path: bool,
+}
+
+impl From<String> for OpenDriveError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            can_copy_path: false,
+        }
+    }
+}
+
 #[tauri::command]
 async fn open_drive(
     app: AppHandle,
     letter: String,
     expected_ip: Option<String>,
     expected_share: Option<String>,
-) -> Result<(), String> {
-    blocking(move || {
-        let l = validate::normalize_drive_letter(&letter).ok_or(tr(Msg::InvalidLetter))?;
+) -> Result<(), OpenDriveError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let l = validate::normalize_drive_letter(&letter)
+            .ok_or_else(|| tr(Msg::InvalidLetter).to_owned())?;
         let engine = app.state::<SharedEngine>();
         let target = engine.drive_target(&l, expected_ip.as_deref(), expected_share.as_deref())?;
         let gate = engine.peer_gate(&target.ip);
@@ -732,10 +803,14 @@ async fn open_drive(
         std::process::Command::new(validate::system_exe("explorer.exe"))
             .arg(format!("{l}:\\"))
             .spawn()
-            .map_err(|_| tr(Msg::Explorer))?;
+            .map_err(|_| OpenDriveError {
+                message: tr(Msg::Explorer).into(),
+                can_copy_path: true,
+            })?;
         Ok(())
     })
     .await
+    .map_err(|_| OpenDriveError::from(tr(Msg::InternalError).to_owned()))?
 }
 
 #[derive(Serialize)]
@@ -751,11 +826,32 @@ struct ShareCandidate {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ShareActionResponse {
+    needs_confirm: Option<String>,
+    open_files_count: Option<u32>,
     cancelled: bool,
     snapshot: Snapshot,
     exposure: String,
     other_writers: bool,
     message: String,
+}
+
+fn share_writer_idle() -> bool {
+    use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    use windows_sys::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+
+    let Ok(_share) = SHARE_OP_LOCK.try_lock() else {
+        return false;
+    };
+    // The elevated writer in sharing.rs can outlive the launcher after a timeout.
+    let name: Vec<_> = "Local\\TailnetMount.ShareWrite\0".encode_utf16().collect();
+    unsafe {
+        let raw = OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr());
+        if raw.is_null() {
+            return GetLastError() == ERROR_FILE_NOT_FOUND;
+        }
+        drop(OwnedHandle::from_raw_handle(raw));
+    }
+    false
 }
 
 fn exclusive_share() -> Result<std::sync::MutexGuard<'static, ()>, String> {
@@ -774,7 +870,8 @@ async fn pick_share_folder(app: AppHandle) -> Result<Option<ShareCandidate>, Str
     blocking(move || {
         let _exclusive = exclusive_share()?;
         let _open = KeepOpenGuard::new();
-        *lock_safe(&PICKED) = None;
+        reset_selection();
+        let generation = PICK_GENERATION.load(Ordering::SeqCst);
         let Some(dir) = rfd::FileDialog::new()
             .set_title(tr(Msg::PickFolder))
             .pick_folder()
@@ -797,7 +894,11 @@ async fn pick_share_folder(app: AppHandle) -> Result<Option<ShareCandidate>, Str
         let suggested_name = sharing::share_name_for(&identity.canonical_path, &taken);
         let account_name = sharing::current_user()?.display_name;
         let tailnet_ready = app.state::<SharedEngine>().self_tailnet_ip().is_some();
-        *lock_safe(&PICKED) = Some(identity);
+        let mut picked = lock_safe(&PICKED);
+        if generation != PICK_GENERATION.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        *picked = Some(identity);
         Ok(Some(ShareCandidate {
             path,
             suggested_name,
@@ -848,15 +949,28 @@ fn remove_managed(
     saved: &config::ShareCfg,
     live: &[smb::LocalShareInfo],
     last: bool,
-    remove: impl FnOnce(&str, Option<&str>, bool) -> Result<sharing::ShareOutcome, sharing::ShareError>,
+    force_open_files: bool,
+    remove: impl FnOnce(
+        &str,
+        Option<&str>,
+        Option<(u32, u32, u32)>,
+        bool,
+        bool,
+    ) -> Result<sharing::ShareOutcome, sharing::ShareError>,
 ) -> Result<sharing::ShareOutcome, sharing::ShareError> {
     if let Some(current) = find_share(live, &saved.name) {
         check_folder(saved, current).map_err(sharing::ShareError::Failed)?;
-        return remove(&saved.name, Some(&saved.path), last);
+        return remove(
+            &saved.name,
+            Some(&saved.path),
+            engine::folder_id(saved),
+            last,
+            force_open_files,
+        );
     }
     // Never request deletion of a newly created share after observing absence.
     if last {
-        return remove(&saved.name, None, true);
+        return remove(&saved.name, None, None, true, false);
     }
     Ok(sharing::ShareOutcome {
         clean_path: None,
@@ -877,6 +991,41 @@ type ShareJobResult = Result<
     String,
 >;
 
+fn share_interruption(
+    snapshot: Snapshot,
+    error: sharing::ShareError,
+) -> Result<ShareActionResponse, String> {
+    let mut exposure = "unknown".to_string();
+    let mut open_files_count = None;
+    let (needs_confirm, message) = match error {
+        sharing::ShareError::Cancelled => (None, Msg::ShareCancelled),
+        sharing::ShareError::ExposureConfirmRequired { exposure: scope } => {
+            exposure = scope;
+            let warning = if exposure == "broader_firewall" {
+                Msg::ExposureBroaderConfirm
+            } else {
+                Msg::ExposureUnknownConfirm
+            };
+            (Some("exposure".into()), warning)
+        }
+        sharing::ShareError::OpenFilesConfirmRequired { count } => {
+            open_files_count = count;
+            (Some("open_files".into()), Msg::ShareOpenFilesConfirm)
+        }
+        sharing::ShareError::Timeout => return Err(tr(Msg::ShareTimeout).into()),
+        sharing::ShareError::Failed(message) => return Err(message),
+    };
+    Ok(ShareActionResponse {
+        cancelled: needs_confirm.is_none(),
+        needs_confirm,
+        open_files_count,
+        snapshot,
+        exposure,
+        other_writers: false,
+        message: tr(message).into(),
+    })
+}
+
 fn share_action(
     app: &AppHandle,
     name: &str,
@@ -892,22 +1041,13 @@ fn share_action(
     let (mut record, result) = job(&e)?;
     let outcome = match result {
         Ok(value) => value,
-        Err(sharing::ShareError::Cancelled) => {
-            return Ok(ShareActionResponse {
-                cancelled: true,
-                snapshot: e.snapshot(),
-                exposure: "unknown".into(),
-                other_writers: false,
-                message: tr(Msg::ShareCancelled).into(),
-            })
-        }
-        Err(sharing::ShareError::Timeout) => {
-            app.state::<RefreshQueue>().request(true);
-            return Err(tr(Msg::ShareTimeout).into());
-        }
-        Err(sharing::ShareError::Failed(message)) => {
-            app.state::<RefreshQueue>().request(true);
-            return Err(message);
+        Err(error) => {
+            let response = share_interruption(e.snapshot(), error);
+            if response.is_err() {
+                drop(exclusive);
+                app.state::<RefreshQueue>().request(true);
+            }
+            return response;
         }
     };
     let message = if let Some(s) = record.as_mut() {
@@ -941,6 +1081,7 @@ fn share_action(
         message.push_str(&warning);
     }
     if let Err(err) = e.record_share(name, record) {
+        drop(exclusive);
         app.state::<RefreshQueue>().request(true);
         return Err(format!("{message} {} {err}", tr(Msg::ShareSaveFailed)));
     }
@@ -952,6 +1093,8 @@ fn share_action(
         message.push_str(tr(Msg::Delayed));
     }
     Ok(ShareActionResponse {
+        needs_confirm: None,
+        open_files_count: None,
         cancelled: false,
         snapshot: result.snapshot,
         exposure: outcome.exposure,
@@ -960,14 +1103,26 @@ fn share_action(
     })
 }
 
+fn creation_aborted(error: &sharing::ShareError) -> bool {
+    matches!(
+        error,
+        sharing::ShareError::Cancelled | sharing::ShareError::ExposureConfirmRequired { .. }
+    )
+}
+
 #[tauri::command]
 async fn create_share(
     app: AppHandle,
     path: String,
     name: String,
     read_only: bool,
+    allow_broader: Option<bool>,
 ) -> Result<ShareActionResponse, String> {
     blocking(move || {
+        if app.state::<SharedEngine>().has_pending_share() {
+            app.state::<RefreshQueue>().request(true);
+            return Err(tr(Msg::SharePending).into());
+        }
         share_action(&app, &name, |e| {
             let ip = e.self_tailnet_ip().ok_or(tr(Msg::NotReady))?;
             let identity = validate::inspect_folder_identity(Path::new(&path))?;
@@ -980,10 +1135,6 @@ async fn create_share(
                 .any(|s| validate::share_key(&s.name) == validate::share_key(&name))
             {
                 return Err(tr(Msg::DuplicateShare).into());
-            }
-            let result = sharing::add(&name, &identity, &ip, read_only);
-            if result.is_ok() {
-                *lock_safe(&PICKED) = None;
             }
             let record = config::ShareCfg {
                 name: name.clone(),
@@ -1001,6 +1152,31 @@ async fn create_share(
                 other_writers: false,
                 acl_verified: false,
             };
+            e.set_pending_share(Some(config::PendingShareCfg {
+                name: record.name.clone(),
+                path: record.path.clone(),
+                read_only,
+                volume_serial: record.volume_serial,
+                file_index_high: record.file_index_high,
+                file_index_low: record.file_index_low,
+            }))?;
+            if lock_safe(&PICKED).as_ref() != Some(&identity) {
+                e.set_pending_share(None)?;
+                return Err(tr(Msg::SelectionChanged).into());
+            }
+            let result = sharing::add(
+                &name,
+                &identity,
+                &ip,
+                read_only,
+                allow_broader.unwrap_or(false),
+            );
+            match &result {
+                Ok(_) => reset_selection(),
+                Err(error) if creation_aborted(error) => e.set_pending_share(None)?,
+                // A failed verification can follow a successful Windows mutation.
+                Err(_) => {}
+            }
             Ok((Some(record), result))
         })
     })
@@ -1012,6 +1188,7 @@ async fn set_share_mode(
     app: AppHandle,
     name: String,
     read_only: bool,
+    allow_broader: Option<bool>,
 ) -> Result<ShareActionResponse, String> {
     blocking(move || {
         share_action(&app, &name, |e| {
@@ -1028,6 +1205,7 @@ async fn set_share_mode(
                 engine::folder_id(&saved),
                 &ip,
                 read_only,
+                allow_broader.unwrap_or(false),
             );
             saved.read_only = read_only;
             Ok((Some(saved), result))
@@ -1037,13 +1215,74 @@ async fn set_share_mode(
 }
 
 #[tauri::command]
-async fn remove_share(app: AppHandle, name: String) -> Result<ShareActionResponse, String> {
+async fn remove_share(
+    app: AppHandle,
+    name: String,
+    force_open_files: Option<bool>,
+) -> Result<ShareActionResponse, String> {
     blocking(move || {
         share_action(&app, &name, |e| {
             let saved = managed_record(e, &name)?;
             let live = smb::inspect_local_shares().map_err(smb::err_text)?;
             let last = !e.has_other_managed_shares(&name, &live);
-            Ok((None, remove_managed(&saved, &live, last, sharing::remove)))
+            let result = remove_managed(
+                &saved,
+                &live,
+                last,
+                force_open_files.unwrap_or(false),
+                sharing::remove,
+            );
+            if let Ok(outcome) = &result {
+                if last && !outcome.share_exists {
+                    // Preserve a retry path before deleting the last managed record.
+                    if let Err(error) = e.set_firewall_cleanup_pending(!outcome.firewall_removed) {
+                        app.state::<RefreshQueue>().request(true);
+                        return Err(format!("{} {error}", tr(Msg::ShareSaveFailed)));
+                    }
+                }
+            }
+            Ok((None, result))
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn retry_firewall_cleanup(app: AppHandle) -> Result<ShareActionResponse, String> {
+    blocking(move || {
+        let exclusive = exclusive_share()?;
+        let open = KeepOpenGuard::new();
+        let e = app.state::<SharedEngine>();
+        e.ensure_writable()?;
+        if !e.snapshot().firewall_cleanup_pending {
+            return Err(tr(Msg::ShareChanged).into());
+        }
+        let live = smb::inspect_local_shares().map_err(smb::err_text)?;
+        if e.has_any_managed_shares(&live) {
+            return Err(tr(Msg::FirewallCleanupPending).into());
+        }
+        match sharing::cleanup_firewall_only() {
+            Ok(outcome) if outcome.firewall_removed && !outcome.share_exists => {
+                e.set_firewall_cleanup_pending(false)?;
+            }
+            Ok(_) => return Err(tr(Msg::FirewallCleanupPending).into()),
+            Err(error) => return share_interruption(e.snapshot(), error),
+        }
+        drop(open);
+        drop(exclusive);
+        let mut message = tr(Msg::FirewallCleaned).to_owned();
+        if refresh_delayed(&app) {
+            message.push(' ');
+            message.push_str(tr(Msg::Delayed));
+        }
+        Ok(ShareActionResponse {
+            needs_confirm: None,
+            open_files_count: None,
+            cancelled: false,
+            snapshot: e.snapshot(),
+            exposure: "unknown".into(),
+            other_writers: false,
+            message,
         })
     })
     .await
@@ -1067,6 +1306,7 @@ fn set_pinned(app: AppHandle, pinned: bool) -> Snapshot {
 #[tauri::command]
 fn hide_window(app: AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
+        notify_hidden(&app);
         hide_explicitly(|| win.hide());
     }
 }
@@ -1285,6 +1525,8 @@ fn main() {
             logout_peer,
             open_drive,
             pick_share_folder,
+            clear_picked_share,
+            retry_firewall_cleanup,
             create_share,
             set_share_mode,
             remove_share,
@@ -1317,11 +1559,13 @@ fn main() {
                     && KEEP_OPEN_COUNT.load(Ordering::SeqCst) == 0
                     && !in_focus_grace(*lock_safe(&FOCUS_GRACE_UNTIL), Instant::now()) =>
             {
+                notify_hidden(window.app_handle());
                 let _ = window.hide();
                 *lock_safe(&LAST_HIDE) = Some(Instant::now());
             }
             WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
+                notify_hidden(window.app_handle());
                 hide_explicitly(|| window.hide());
             }
             _ => {}
@@ -1423,6 +1667,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn failed_or_timed_out_creation_keeps_pending_share_for_recovery() {
+        use sharing::ShareError::*;
+        assert!(!creation_aborted(&Failed("verification failed".into())));
+        assert!(!creation_aborted(&Timeout));
+        assert!(!creation_aborted(&OpenFilesConfirmRequired { count: None }));
+        assert!(creation_aborted(&Cancelled));
+        assert!(creation_aborted(&ExposureConfirmRequired {
+            exposure: "unknown".into()
+        }));
+    }
+
+    #[test]
+    fn share_confirmations_are_distinct_from_success_and_cancel() {
+        let response = |error| {
+            serde_json::to_value(share_interruption(Snapshot::default(), error).unwrap()).unwrap()
+        };
+        let scope = response(sharing::ShareError::ExposureConfirmRequired {
+            exposure: "broader_firewall".into(),
+        });
+        assert_eq!(scope["needsConfirm"], "exposure");
+        assert_eq!(scope["exposure"], "broader_firewall");
+        assert_eq!(scope["cancelled"], false);
+        let files = response(sharing::ShareError::OpenFilesConfirmRequired { count: Some(3) });
+        assert_eq!(files["needsConfirm"], "open_files");
+        assert_eq!(files["openFilesCount"], 3);
+        let cancelled = response(sharing::ShareError::Cancelled);
+        assert_eq!(cancelled["cancelled"], true);
+        assert!(cancelled["needsConfirm"].is_null());
+    }
+
+    #[test]
+    fn unverified_drives_never_offer_copy() {
+        let error = OpenDriveError::from(tr(Msg::Unverified).to_owned());
+        assert_eq!(serde_json::to_value(error).unwrap()["canCopyPath"], false);
+    }
+
+    #[test]
     fn explicit_hide_clears_only_login_hold() {
         let previous_pin = PINNED.swap(true, Ordering::SeqCst);
         let _operation = KeepOpenGuard::new();
@@ -1498,10 +1779,13 @@ mod tests {
             "name":"Docs","path":r"D:\docs","managed":true
         }))
         .unwrap();
-        let nonlast =
-            remove_managed(&saved, &[], false, |_, _, _| panic!("unexpected elevation")).unwrap();
+        let nonlast = remove_managed(&saved, &[], false, false, |_, _, _, _, _| {
+            panic!("unexpected elevation")
+        })
+        .unwrap();
         assert!(!nonlast.share_exists && !nonlast.firewall_removed);
-        let result = remove_managed(&saved, &[], true, |name, path, last| {
+        let result = remove_managed(&saved, &[], true, false, |name, path, id, last, force| {
+            assert!(id.is_none() && !force);
             assert_eq!(name, "Docs");
             assert_eq!(path, None);
             assert!(last);
@@ -1520,10 +1804,12 @@ mod tests {
             other_writers: false,
             acl_verified: false,
         };
-        assert!(remove_managed(&saved, &[changed], true, |_, _, _| panic!(
-            "unexpected deletion"
-        ))
-        .is_err());
+        assert!(
+            remove_managed(&saved, &[changed], true, false, |_, _, _, _, _| panic!(
+                "unexpected deletion"
+            ))
+            .is_err()
+        );
     }
 
     #[test]

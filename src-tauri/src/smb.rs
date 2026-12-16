@@ -497,6 +497,14 @@ pub fn has_credential(ip: &str) -> bool {
     read_credential_info(ip).exists
 }
 
+/// Request a non-forced IPC$ disconnect after a peer identity mismatch.
+pub fn disconnect_ipc_nonforce(ip: &str) -> UnmountResult {
+    if !validate::is_tailscale_ip(ip) {
+        return UnmountResult::Error(ERROR_INVALID_PARAMETER);
+    }
+    unmount_unc(&format!(r"\\{ip}\IPC$"), false)
+}
+
 pub fn clear_credential(ip: &str, force_ipc: bool) -> ClearCredResult {
     if !validate::is_tailscale_ip(ip) {
         return ClearCredResult {
@@ -738,6 +746,22 @@ mod tests {
         assert_eq!(read_credential_info("127.0.0.1").error, Some(87));
         assert_eq!(SecretWide::new(" a ").0.as_slice(), [32, 97, 32, 0]);
         assert_eq!(SecretBytes::new(" a ").0.as_slice(), [32, 0, 97, 0, 32, 0]);
+    }
+
+    #[test]
+    fn ipc_disconnect_rejects_invalid_targets_before_io() {
+        for ip in [
+            "",
+            "localhost",
+            "127.0.0.1",
+            "100.100.100.100",
+            r"100.64.0.10\other",
+        ] {
+            assert_eq!(
+                disconnect_ipc_nonforce(ip),
+                UnmountResult::Error(ERROR_INVALID_PARAMETER)
+            );
+        }
     }
 
     #[test]

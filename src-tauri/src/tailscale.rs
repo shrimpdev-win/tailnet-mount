@@ -3,15 +3,21 @@ use crate::i18n::Msg;
 use crate::validate;
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::io::{self, Read};
 use std::net::Ipv6Addr;
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, FILE_ATTRIBUTE_REPARSE_POINT};
+use winreg::{
+    enums::{HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_WOW64_32KEY, KEY_WOW64_64KEY},
+    RegKey,
+};
 
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -99,30 +105,96 @@ fn local_path(path: &Path) -> bool {
     unsafe { GetDriveTypeW(root.as_ptr()) == 3 }
 }
 
-fn exe() -> Result<PathBuf, TsError> {
-    let mut dirs: Vec<_> = ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]
-        .into_iter()
-        .filter_map(std::env::var_os)
-        .map(|p| PathBuf::from(p).join("Tailscale"))
-        .collect();
-    dirs.push(PathBuf::from(r"C:\Program Files\Tailscale"));
-    if let Some(path) = std::env::var_os("PATH") {
-        dirs.extend(std::env::split_paths(&path));
-    }
-    for dir in dirs {
-        if !local_path(&dir) {
-            continue;
+fn install_dirs() -> Vec<PathBuf> {
+    // Resolve ProgramFiles, ProgramFiles(x86) and ProgramW6432 from machine
+    // settings, never from process-controlled environment variables or PATH.
+    let machine = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let mut dirs = Vec::new();
+    for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
+        if let Ok(key) = machine.open_subkey_with_flags(
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion",
+            KEY_QUERY_VALUE | view,
+        ) {
+            for name in [
+                "ProgramFilesDir",
+                "ProgramFilesDir (x86)",
+                "ProgramW6432Dir",
+            ] {
+                if let Ok(root) = key.get_value::<OsString, _>(name) {
+                    dirs.push(PathBuf::from(root).join("Tailscale"));
+                }
+            }
         }
+    }
+    dirs.push(PathBuf::from(r"C:\Program Files\Tailscale"));
+    // The 32-bit registry view includes the WOW6432Node installation.
+    for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
+        if let Ok(key) =
+            machine.open_subkey_with_flags(r"SOFTWARE\Tailscale IPN", KEY_QUERY_VALUE | view)
+        {
+            for name in ["InstallDir", "InstallLocation"] {
+                if let Ok(dir) = key.get_value::<OsString, _>(name) {
+                    dirs.push(PathBuf::from(dir));
+                }
+            }
+        }
+    }
+    dirs
+}
+
+fn trusted_binary(
+    dir: &Path,
+    bin: &Path,
+    mut inspect: impl FnMut(&Path) -> io::Result<(bool, bool, u32)>,
+) -> io::Result<bool> {
+    if !local_path(dir)
+        || !local_path(bin)
+        || dir.components().any(|c| matches!(c, Component::ParentDir))
+    {
+        return Ok(false);
+    }
+    // Inspect each parent before touching its children, including the executable.
+    let parts: Vec<_> = bin.ancestors().collect();
+    for path in parts.into_iter().rev() {
+        let (is_dir, is_file, attrs) = inspect(path)?;
+        if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || !(if path == bin { is_file } else { is_dir })
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn exe() -> Result<PathBuf, TsError> {
+    find_exe(install_dirs(), |dir, bin| {
+        trusted_binary(dir, bin, |path| {
+            let m = std::fs::symlink_metadata(path)?;
+            Ok((m.is_dir(), m.is_file(), m.file_attributes()))
+        })
+    })
+}
+
+fn find_exe(
+    dirs: impl IntoIterator<Item = PathBuf>,
+    mut check: impl FnMut(&Path, &Path) -> io::Result<bool>,
+) -> Result<PathBuf, TsError> {
+    let mut saw_access_denied = false;
+    for dir in dirs {
         let bin = dir.join("tailscale.exe");
-        match bin.metadata() {
-            Ok(m) if m.is_file() => return Ok(bin),
+        match check(&dir, &bin) {
+            Ok(true) => return Ok(bin),
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                return Err(TsError::AccessDenied)
+                saw_access_denied = true;
             }
             _ => {}
         }
     }
-    Err(TsError::Missing)
+    if saw_access_denied {
+        Err(TsError::AccessDenied)
+    } else {
+        Err(TsError::Missing)
+    }
 }
 
 fn display_name(n: &Node) -> String {
@@ -383,6 +455,67 @@ pub fn status() -> StatusResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_candidates_are_machine_installations_only() {
+        let dirs = install_dirs();
+        assert!(dirs.contains(&PathBuf::from(r"C:\Program Files\Tailscale")));
+        assert!(!dirs.contains(&std::env::temp_dir().join("tm-untrusted-path-only")));
+        for dir in [
+            r".\Tailscale",
+            r"\\server\share",
+            r"C:\Program Files\..\temp",
+        ] {
+            let path = Path::new(dir);
+            assert!(
+                !trusted_binary(path, &path.join("tailscale.exe"), |_| panic!(
+                    "invalid path reached disk"
+                ))
+                .unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn cli_access_denied_is_reported_only_after_exhausting_candidates() {
+        let denied = PathBuf::from(r"C:\Denied");
+        let missing = PathBuf::from(r"C:\Missing");
+        let valid = PathBuf::from(r"D:\Tailscale");
+        let dirs = [denied.clone(), missing.clone(), valid.clone()];
+        let check = |dir: &Path, _: &Path| {
+            if dir == denied {
+                Err(io::ErrorKind::PermissionDenied.into())
+            } else if dir == missing {
+                Err(io::ErrorKind::NotFound.into())
+            } else {
+                Ok(dir == valid)
+            }
+        };
+        assert_eq!(find_exe(dirs, check), Ok(valid.join("tailscale.exe")));
+        assert_eq!(
+            find_exe([denied.clone(), missing.clone()], check),
+            Err(TsError::AccessDenied)
+        );
+        assert_eq!(find_exe([missing.clone()], check), Err(TsError::Missing));
+    }
+
+    #[test]
+    fn cli_rejects_reparse_points_on_ancestors_and_file() {
+        let dir = Path::new(r"C:\Program Files\Tailscale");
+        let bin = dir.join("tailscale.exe");
+        for link in [None, dir.parent(), Some(dir), Some(bin.as_path())] {
+            let accepted = trusted_binary(dir, &bin, |path| {
+                let attrs = if Some(path) == link {
+                    FILE_ATTRIBUTE_REPARSE_POINT
+                } else {
+                    0
+                };
+                Ok((path != bin, path == bin, attrs))
+            })
+            .unwrap();
+            assert_eq!(accepted, link.is_none());
+        }
+    }
 
     #[test]
     fn pending_reader_retains_one_slot_after_timeout() {

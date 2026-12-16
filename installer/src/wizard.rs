@@ -262,6 +262,7 @@ mod tests {
     #[test]
     #[ignore = "requires a Windows desktop with WebView2 installed"]
     fn native_webview_ready() {
+        platform::harden_dll_search().unwrap();
         assert_eq!(show().unwrap(), 0);
     }
     #[test]

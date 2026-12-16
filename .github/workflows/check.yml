@@ -10,11 +10,11 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 22
 
@@ -30,6 +30,9 @@ jobs:
       - name: Run browser tests
         run: npm run test:ui
 
+      - name: Run installer wizard tests
+        run: node installer/tests/wizard.cjs
+
       - name: Install stable Rust
         run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
 
@@ -40,16 +43,16 @@ jobs:
         run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
 
       - name: Lint Rust
-        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
 
       - name: Run Rust tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
 
       - name: Check installer formatting
         run: cargo fmt --manifest-path installer/Cargo.toml --check
 
       - name: Lint installer
-        run: cargo clippy --manifest-path installer/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --manifest-path installer/Cargo.toml --locked --all-targets -- -D warnings
 
       - name: Run installer tests
-        run: cargo test --manifest-path installer/Cargo.toml
+        run: cargo test --manifest-path installer/Cargo.toml --locked

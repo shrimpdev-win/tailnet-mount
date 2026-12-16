@@ -25,7 +25,7 @@ pub struct FolderIdentity {
 
 pub const INVALID_SHARE_CHARS: &str = r#"\/[]:|<>+=;,?*""#;
 
-/// 유효한 Tailscale IPv4 주소(`100.64.0.0/10`, 양 끝 주소와 Quad100 제외)인지 확인한다.
+/// Only accept device addresses in the Tailscale CGNAT range.
 pub fn is_tailscale_ip(ip: &str) -> bool {
     // 공백이나 포트, 슬래시 등이 섞인 문자열은 즉시 거부
     if ip.is_empty() || ip.bytes().any(|b| !b.is_ascii_digit() && b != b'.') {
@@ -38,11 +38,15 @@ pub fn is_tailscale_ip(ip: &str) -> bool {
     if o[0] != 100 || !(64..=127).contains(&o[1]) {
         return false;
     }
-    // 100.64.0.0 (네트워크 주소) 및 100.127.255.255 (브로드캐스트) 제외
-    if (o[1] == 64 && o[2] == 0 && o[3] == 0) || (o[1] == 127 && o[2] == 255 && o[3] == 255) {
-        return false;
-    }
-    o != [100, 100, 100, 100]
+    // https://tailscale.com/docs/reference/reserved-ip-addresses
+    !matches!(
+        o,
+        [100, 64, 0, 0]
+            | [100, 127, 255, 255]
+            | [100, 100, 0 | 100, _]
+            | [100, 115, 92 | 93, _]
+            | [100, 101, 102, 103]
+    )
 }
 
 pub fn share_key(name: &str) -> String {
@@ -392,6 +396,33 @@ mod tests {
         assert!(!is_tailscale_ip("evil.example.com"));
         assert!(!is_tailscale_ip(r"\\100.64.10.10"));
         assert!(!is_tailscale_ip("100.64.10.10:445"));
+    }
+
+    #[test]
+    fn reserved_device_ranges_exclude_only_the_documented_blocks() {
+        for ip in [
+            "100.100.0.0",
+            "100.100.0.255",
+            "100.100.100.0",
+            "100.100.100.255",
+            "100.115.92.0",
+            "100.115.93.255",
+            "100.101.102.103",
+        ] {
+            assert!(!is_tailscale_ip(ip), "{ip}");
+        }
+        for ip in [
+            "100.64.0.10",
+            "100.64.10.10",
+            "100.100.1.0",
+            "100.100.99.255",
+            "100.100.101.0",
+            "100.115.91.255",
+            "100.115.94.0",
+            "100.101.102.104",
+        ] {
+            assert!(is_tailscale_ip(ip), "{ip}");
+        }
     }
 
     #[test]

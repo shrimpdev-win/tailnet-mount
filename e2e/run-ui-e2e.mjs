@@ -41,20 +41,21 @@ function installMock() {
     aclStatus: writable ? "drifted" : "verified", canModify: true, readOnly: !writable,
     exposure: writable ? "broader_firewall" : "tailnet_only", otherWriters: writable });
   const initial = {
-    phase: "ready", tailscale: "ok", tailnetId: "sample", appVersion: "1.0.0", selfName: "Studio",
+    phase: "ready", tailscale: "ok", firewallCleanupPending: false, tailnetId: "sample", appVersion: "1.0.1", selfName: "Studio",
     selfAccount: "Studio\\Alex", pinned: false, autostart: true, autostartStatus: "registered",
     peers: [peer(10, "Office", [drive("Z", "Projects")]), peer(11, "Notebook", [drive("M", "Photos")]),
       { ...peer(12, "Archive", []), online: false, smb: false, smbProbeState: "offline" }],
     myShares: [folder("Documents", false), folder("Media", true)], lastObservedAt: Date.now(),
   };
   let revision = 0;
-  let emit;
+  const events = new Map();
+  window.emitNative = name => events.get(name)?.({ payload: null });
   const snapshot = () => structuredClone({ ...window.data, revision: ++revision });
   window.data = structuredClone(initial);
   window.calls = [];
   window.update = (patch = {}) => {
     Object.assign(window.data, patch);
-    emit({ payload: snapshot() });
+    events.get("state")({ payload: snapshot() });
   };
   window.resetData = () => window.update(structuredClone(initial));
   window.setHidden = hidden => {
@@ -64,9 +65,9 @@ function installMock() {
   window.authRequests = () => calls.filter(([cmd]) => cmd === "set_auth_keep_open").map(([, args]) => args.active);
   window.authActive = true;
   window.__TAURI__ = {
-    event: { listen: async (event, fn) => { emit = fn; } },
+    event: { listen: async (event, fn) => { events.set(event, fn); } },
     core: { invoke: async (cmd, args) => {
-      calls.push([cmd, cmd === "login" ? null : args]);
+      calls.push([cmd, cmd === "login" ? { ip: args.ip, peerId: args.peerId, tailnetId: args.tailnetId } : args]);
       switch (cmd) {
         case "get_state": case "refresh_now": return snapshot();
         case "list_shares": return window.listResult || { status: "ok", shares: ["Design"] };
@@ -80,7 +81,21 @@ function installMock() {
           }
           window.authActive = args.active;
           return;
-        case "remove_share": case "set_share_mode":
+        case "open_drive":
+          if (window.driveFailure) throw window.driveFailure;
+          return;
+        case "clear_picked_share": return;
+        case "retry_firewall_cleanup":
+          if (window.cleanupFailure) throw "Check the firewall.";
+          data.firewallCleanupPending = false;
+          return { snapshot: snapshot(), cancelled: false, message: window.cleanupMessage };
+        case "remove_share": case "set_share_mode": case "create_share":
+          if (cmd === "remove_share" && window.openFiles !== undefined && !args.forceOpenFiles) {
+            return { snapshot: snapshot(), needsConfirm: "open_files", openFilesCount: window.openFiles };
+          }
+          if (cmd !== "remove_share" && window.exposure && !args.allowBroader) {
+            return { snapshot: snapshot(), needsConfirm: "exposure", exposure: window.exposure };
+          }
           return { snapshot: snapshot(), cancelled: false, otherWriters: false,
             exposure: cmd === "remove_share" ? "unknown" : "tailnet_only", message: window.shareResult };
         case "unmount_mount": case "forget_mount": {
@@ -94,7 +109,7 @@ function installMock() {
           tailnetReady: true, accountName: data.selfAccount };
         case "get_drive_letters": return Array.from("DEFGHIJKLMNOPQRSTUVWXYZ", letter => ({ letter,
           status: letter === "D" ? "in_use_os" : letter === "M" ? "reserved_app" : "free" }));
-        case "set_locale": case "open_drive": case "hide_window": case "open_external_url": return;
+        case "set_locale": case "hide_window": case "open_external_url": return;
         default: console.error("Unexpected IPC", cmd);
       }
     } },
@@ -311,7 +326,7 @@ async function preferencesFor(lang, theme) {
   await click("#themes [data-theme=" + theme + "]");
   assert.deepEqual(await lastCall("set_locale"), { locale: lang });
   assert.equal(await valueOf("header h1"), "TailnetMount");
-  assert.equal(await valueOf("#preferences strong"), "TailnetMount v1.0.0 · GPL-3.0-only");
+  assert.equal(await valueOf("#preferences strong"), "TailnetMount v1.0.1 · GPL-3.0-only");
   if (lang === "ko") assert.equal(await valueOf("[data-i18n=subtitle]"), "Tailscale 공유 폴더 · 네트워크 드라이브");
   assert.deepEqual(await evaluate("[document.documentElement.lang, localStorage.locale, localStorage.theme, getComputedStyle(document.body).backgroundColor]"),
     [lang, lang, theme, theme === "dark" ? "rgb(16, 20, 30)" : "rgb(246, 247, 251)"]);
@@ -330,6 +345,16 @@ async function checkAuthWindow() {
   await evaluate("setHidden(false)");
   await until("authActive");
 
+  await evaluate(password + ".value='sample'; emitNative('window-hidden')");
+  assert.deepEqual(await evaluate("[" + password + ".value, authActive]"), ["", false]);
+  await evaluate("setHidden(false)");
+  await until("authActive");
+  await evaluate(password + ".value='sample'");
+  await click(".peer-head");
+  assert.equal(await evaluate(password + ".value"), "");
+  await click(".peer-head");
+  await evaluate(password + ".value='sample'; $('search').dispatchEvent(new Event('input'))");
+  assert.equal(await evaluate(password + ".value"), "");
   // Simulate a native tray hide without the header button.
   await evaluate(password + ".value='sample'; setHidden(true); update()");
   assert.deepEqual(await evaluate("[" + password + ".value, authActive]"), ["", false]);
@@ -339,6 +364,7 @@ async function checkAuthWindow() {
   // Escape can hide the window when an open login form is on the other tab.
   await evaluate(password + ".value='sample'");
   await click("#local-tab");
+  assert.equal(await evaluate(password + ".value"), "");
   const hideCount = await evaluate("calls.filter(([cmd]) => cmd === 'hide_window').length");
   await cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
   await cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
@@ -442,6 +468,106 @@ async function checkShareResults() {
   console.log("PASS · share removal, cleanup warnings, delayed refresh and persistence in 4 languages");
 }
 
+async function checkHardening() {
+  await viewport(380, 480);
+  await evaluate("resetData(); window.driveFailure = { canCopyPath: false, message: 'Unverified' }");
+  await click(".drive:first-child");
+  assert(await evaluate("$('copy-toast').hidden && !$('copy-toast').onclick && $('toast-message').textContent === t('verifyDrive')"));
+  await evaluate("window.driveFailure.canCopyPath = true");
+  await click(".drive:first-child");
+  assert(await evaluate("!$('copy-toast').hidden && $('copy-toast').textContent === t('copyPath')"));
+  await click("#close-toast");
+  await evaluate("delete window.driveFailure; update({peers: []}); resetData(); window.listResult = {status:'auth', code:5}; Object.assign(data.peers[0], {hasCred:true, savedUser:'Previous', credForeign:true}); update()");
+  await click(".peer-head");
+  await until("!document.querySelector('.login').hidden");
+  assert(await evaluate("document.querySelector('[name=user]').value === '' && !document.querySelector('[name=remember]').checked"));
+  assert.equal(await valueOf(".credential-warning"), await evaluate("t('foreignCred')"));
+  await click(".credentials button");
+  assert(await evaluate("$('sheet-description').textContent.includes(t('foreignCred'))"));
+  await click("#cancel");
+  await evaluate("Object.assign(data.peers[0], {credForeign:false, credCheckFailed:true, hasCred:false}); update()");
+  assert.equal(await valueOf(".credential-warning"), await evaluate("t('credCheckFailed')"));
+  await evaluate("Object.assign(data.peers[0], {inTailnet:false, online:false, smb:false, savedUser:null, credCheckFailed:false, hasCred:true, credForeign:true}); update()");
+  assert.equal(await valueOf(".credential-warning"), await evaluate("t('foreignCred')"));
+  await click(".credentials button");
+  assert(await evaluate("$('sheet-description').textContent.includes(t('foreignCred'))"));
+  await click("#cancel");
+  await click("#local-tab");
+  const count = cmd => evaluate("calls.filter(([c]) => c === " + JSON.stringify(cmd) + ").length");
+  const picked = await count("clear_picked_share");
+  await click("#add");
+  await click("#cancel");
+  assert.equal(await count("clear_picked_share"), picked + 1);
+  await click("#add");
+  await evaluate("emitNative('window-hidden'); setHidden(false)");
+  assert.equal(await count("clear_picked_share"), picked + 2);
+  assert(await evaluate("!sheet.open"));
+
+  for (const lang of ["en", "ko", "ja", "zh"]) {
+    for (const theme of ["light", "dark"]) {
+      await preferencesFor(lang, theme);
+      await click("#close-settings");
+      await evaluate("update({firewallCleanupPending:true})");
+      await audit(lang + theme + "-pending");
+      assert(await evaluate("!$('cleanup-pending').hidden && $('retry-cleanup').textContent === t('retryCleanup')"));
+      for (const [cmd, selector, args, key] of [
+        ["create_share", "#add", { name: "Work", path: "D:\\Shared\\Work", readOnly: true }, "allowBroader"],
+        ["set_share_mode", "#managed .card .outline", { name: "Documents", readOnly: false }, "allowBroader"],
+        ["remove_share", "#managed .card .danger", { name: "Documents" }, "forceOpenFiles"],
+      ]) {
+        const removing = cmd === "remove_share";
+        const broader = cmd === "create_share";
+        await evaluate("window.exposure = " + JSON.stringify(broader ? "broader_firewall" : "unknown") +
+          "; window.openFiles = " + (theme === "light" ? "3" : "null"));
+        const before = await count(cmd);
+        await click(selector);
+        await click("#confirm");
+        await until("sheet.open && sheet.getAttribute('role') === 'alertdialog' && !submitting && $('sheet-description').textContent.includes(t('" +
+          (removing ? "remoteLoss" : broader ? "exposureBroader" : "exposureUnknown") + "'))");
+        assert.equal(await count(cmd), before + 1);
+        assert.deepEqual(await lastCall(cmd), { ...args, [key]: false });
+        if (removing) assert(await evaluate("$('sheet-description').textContent.includes(" +
+          (theme === "light" ? "t('fileCount',3)" : "t('fileCountUnknown')") + ")"));
+        await audit(lang + theme + "-" + cmd);
+        await click("#confirm");
+        await until("!sheet.open && !$('toast').hidden");
+        assert.equal(await count(cmd), before + 2);
+        assert.deepEqual(await lastCall(cmd), { ...args, [key]: true });
+        await click("#close-toast");
+      }
+    }
+  }
+  await click("#add");
+  await click("#confirm");
+  const creates = await count("create_share");
+  await click("#cancel");
+  assert.equal(await count("create_share"), creates);
+  assert.equal(await count("clear_picked_share"), picked + 3);
+  await evaluate("delete window.exposure; delete window.openFiles; window.cleanupFailure = true; update({myShares: []})");
+  await click("#retry-cleanup");
+  assert(await evaluate("!$('cleanup-pending').hidden && !$('retry-cleanup').disabled"));
+  await evaluate("window.cleanupFailure = false");
+  for (const [warning, delay] of [["Previous settings warning", ""], ["", " Refresh delayed."], ["", ""]]) {
+    await evaluate("window.cleanupMessage = t('cleaned') + " + JSON.stringify(delay) +
+      "; update({firewallCleanupPending:true, persistenceWarning:" + JSON.stringify(warning || null) + "})");
+    await click("#retry-cleanup");
+    await until("$('cleanup-pending').hidden && !$('toast').hidden");
+    const text = await valueOf("#toast-message");
+    assert(text.includes(await evaluate("t('cleaned')")));
+    assert(!text.includes(await evaluate("t('cleanupPending')")));
+    if (warning) assert(text.includes(warning));
+    if (delay) assert(text.includes(delay));
+    await click("#close-toast");
+  }
+  assert.equal(await count("retry_firewall_cleanup"), 4);
+  await evaluate("delete window.cleanupMessage");
+  await click("#remote-tab");
+  await evaluate("update({peers:[]}); resetData()");
+  await click(".peer-head");
+  await viewport(440, 640);
+  console.log("PASS · identity, credentials, selection reset, exposure, open files and cleanup · 4 languages × 2 themes at 380×480");
+}
+
 async function run() {
   const strings = {
     en: ["Tailscale connected · 2", "Remote Drives", "Share Folders", "Errors only", "Incorrect username or password.", "Another account is connected to this PC."],
@@ -472,7 +598,7 @@ async function run() {
   console.log("PASS · quick open, counts, hide and safe messages");
 
   await preferencesFor("en", "light");
-  assert.equal(await valueOf("#version"), "v1.0.0");
+  assert.equal(await valueOf("#version"), "v1.0.1");
   for (const [selector, target] of [["#website", "website_en"], ["#github", "github"], ["#license", "license"]]) {
     await click(selector);
     assert.deepEqual(await lastCall("open_external_url"), { target });
@@ -506,6 +632,7 @@ async function run() {
     await click(".login .primary");
   };
   await checkLoginMessages(submit);
+  assert.deepEqual(await lastCall("login"), { ip: "100.64.0.10", peerId: "device-10", tailnetId: "sample" });
   await submit();
   await until("!document.querySelector('.login > button').hidden");
   assert.equal(await valueOf(".login > button"), "Clear existing connections and retry");
@@ -538,6 +665,7 @@ async function run() {
   await click("#close-toast");
   console.log("PASS · force disconnect preserves entry, remove is separate");
   await checkShareResults();
+  await checkHardening();
 
   await evaluate("resetData(); window.listResult = { status:'error', code:1326, message:'Untranslated' }; Object.assign(data.peers[0].mounts[0], { status:'auth_paused', errorCode:1326, error:'Untranslated' }); update()");
   await click("#refresh");

@@ -16,7 +16,7 @@ const files = new Map([
   ["/wizard.js", ["application/javascript", join(src,"wizard.js")]],
   ["/app-icon.png", ["image/png", join(root,"src-tauri/icons/app-icon.png")]],
 ]);
-const init = { event:"init", version:"1.0.0", path:"D:\\Users\\Demo\\AppData\\Local\\TailnetMount",
+const init = { event:"init", version:"1.0.1", path:"D:\\Users\\Demo\\AppData\\Local\\TailnetMount",
   translations:require("../src/translations.json"), license:readFileSync(join(root,"LICENSE"),"utf8") };
 const server = createServer((req,res) => {
   const item = files.get(req.url);

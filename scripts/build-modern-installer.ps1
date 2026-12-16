@@ -37,6 +37,11 @@ try {
         throw "Tauri did not refresh the NSIS package: $payload"
     }
     Assert-TailnetMountPayload -File $package -Version $version
+    if ($SkipTauriBuild) {
+        $payloadHash = (Get-FileHash -LiteralPath $package.FullName -Algorithm SHA256).Hash
+        Write-Warning "Reusing an existing NSIS package (-SkipTauriBuild). Verify its origin and hash before distribution."
+        Write-Output ("NSIS last modified (UTC) {0:O} | SHA-256 {1}" -f $package.LastWriteTimeUtc, $payloadHash)
+    }
     $env:TM_NSIS_PAYLOAD = $package.FullName
     $env:CARGO_TARGET_DIR = Join-Path $root 'installer\target'
     & cargo build --release --manifest-path installer/Cargo.toml
@@ -52,6 +57,8 @@ try {
     $hash = (Get-FileHash -LiteralPath $output -Algorithm SHA256).Hash
     Write-Output $file.FullName
     Write-Output ("{0:N0} bytes | SHA-256 {1}" -f $file.Length, $hash)
+    $signature = Get-AuthenticodeSignature -LiteralPath $output
+    Write-Output ("Authenticode Status: {0}" -f $signature.Status)
 } finally {
     $env:TM_NSIS_PAYLOAD = $oldPayload
     $env:CARGO_TARGET_DIR = $oldTarget

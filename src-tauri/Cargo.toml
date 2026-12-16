@@ -1,6 +1,6 @@
 [package]
 name = "tailnet-mount"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 license = "GPL-3.0-only"
 authors = ["shrimpdev <shrimpdev001@gmail.com>"]

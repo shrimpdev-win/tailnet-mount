@@ -82,6 +82,48 @@ pub fn windows_error(key: Msg, code: u32) -> String {
 
 // Column order follows Locale: English, Korean, Japanese, Simplified Chinese.
 messages! {
+    ConfigTooLarge => [
+        "The settings file exceeds 1 MB. Saving is paused to protect the file.",
+        "설정 파일이 1MB를 초과해 원본 보호를 위해 저장을 중단했습니다.",
+        "設定ファイルが 1 MB を超えたため、元のファイルを保護するために保存を停止しました。",
+        "设置文件超过 1 MB，已暂停保存以保护原文件。",
+    ],
+    ExposureBroaderConfirm => [
+        "Other firewall rules may allow access outside Tailscale. Continue?",
+        "다른 방화벽 규칙으로 Tailscale 외부에서도 접근할 수 있습니다. 계속하시겠습니까?",
+        "他のファイアウォール規則により Tailscale の外部からもアクセスできる可能性があります。続行しますか？",
+        "其他防火墙规则可能允许从 Tailscale 外部访问。是否继续？",
+    ],
+    ExposureUnknownConfirm => [
+        "Could not verify whether access is limited to Tailscale. Continue?",
+        "접근 범위가 Tailscale로 제한되는지 확인하지 못했습니다. 계속하시겠습니까?",
+        "アクセスが Tailscale 内に限定されているか確認できません。続行しますか？",
+        "无法确认访问是否仅限于 Tailscale。是否继续？",
+    ],
+    ShareOpenFilesConfirm => [
+        "Stopping sharing may discard unsaved changes on other devices. Continue?",
+        "공유를 중지하면 다른 기기에서 저장하지 않은 변경 내용이 사라질 수 있습니다. 계속하시겠습니까?",
+        "共有を停止すると、他のデバイスで未保存の変更が失われる可能性があります。続行しますか？",
+        "停止共享可能导致其他设备上未保存的更改丢失。是否继续？",
+    ],
+    FirewallCleanupPending => [
+        "The SMB firewall rule may still be active. Retry cleanup after stopping all managed shares.",
+        "SMB 방화벽 규칙이 남아 있을 수 있습니다. 관리 중인 공유를 모두 중지한 후 다시 정리하세요.",
+        "SMB ファイアウォール規則が残っている可能性があります。管理中の共有をすべて停止してから再試行してください。",
+        "SMB 防火墙规则可能仍然有效。请停止所有受管理的共享后重试清理。",
+    ],
+    FirewallCleaned => [
+        "The SMB firewall rule has been removed.",
+        "SMB 방화벽 규칙을 정리했습니다.",
+        "SMB ファイアウォール規則を削除しました。",
+        "已清理 SMB 防火墙规则。",
+    ],
+    ForeignCredentialWarn => [
+        "Could not confirm which device the saved account belongs to. Verify it before replacing or removing it.",
+        "저장된 계정이 어느 기기의 것인지 확인하지 못했습니다. 교체하거나 삭제하기 전에 확인하세요.",
+        "保存済みのアカウントの対象デバイスを確認できません。上書きや削除の前にご確認ください。",
+        "无法确认已保存的账户属于哪台设备。请在替换或删除前核对。",
+    ],
     DataFolder => [
         "Could not find the user data folder.",
         "사용자 데이터 폴더를 찾을 수 없습니다.",

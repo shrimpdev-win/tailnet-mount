@@ -6,7 +6,7 @@
     <a href="https://shrimpdev.win/en/programs/tailnet-mount/"><img alt="Download — shrimpdev.win" src="https://img.shields.io/badge/Download-shrimpdev.win-2563EB"></a>
     <a href="https://github.com/shrimpdev-win/tailnet-mount/actions/workflows/check.yml"><img alt="Checks" src="https://github.com/shrimpdev-win/tailnet-mount/actions/workflows/check.yml/badge.svg"></a>
     <a href="LICENSE"><img alt="License: GPL-3.0-only" src="https://img.shields.io/badge/License-GPL--3.0--only-475569"></a>
-    <a href="https://shrimpdev.win/en/programs/tailnet-mount/"><img alt="Version: 1.0.0" src="https://img.shields.io/badge/Version-1.0.0-2563EB"></a>
+    <a href="https://shrimpdev.win/en/programs/tailnet-mount/"><img alt="Version: 1.0.1" src="https://img.shields.io/badge/Version-1.0.1-2563EB"></a>
     <img alt="Platform: Windows 10/11" src="https://img.shields.io/badge/Platform-Windows%2010%2F11-475569">
     <img alt="Languages: EN · KO · JA · ZH" src="https://img.shields.io/badge/Languages-EN%20%C2%B7%20KO%20%C2%B7%20JA%20%C2%B7%20ZH-475569">
   </p>

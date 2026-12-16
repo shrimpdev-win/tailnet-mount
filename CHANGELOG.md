@@ -2,6 +2,20 @@
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [v1.0.1](https://shrimpdev.win/en/programs/tailnet-mount/) — 2026-12-17
+
+Security and reliability hardening release for Windows 10 and 11 (x64).
+
+### Security
+
+- Require explicit confirmation before creating a local share or expanding to write access when Windows Firewall exposure is broader than Tailscale or cannot be verified, rolling back newly created rules on abort.
+- Check for open remote files (`Get-SmbOpenFile`) and re-verify locked folder identity before stopping a managed share, requiring explicit confirmation if files are open or cannot be inspected.
+- Verify the selected `peerId` and `tailnetId` before SMB login, attempt non-force cleanup of newly created `IPC$` or drive mappings if peer identity changes immediately after connection, and track non-secret credential ownership metadata so foreign or mismatched Windows Credential Manager entries are flagged instead of auto-filled.
+- Preserve pending firewall cleanup and pending share creation state across partial failures so orphaned firewall rules can be retried in-app and verified managed shares can be recovered safely.
+- Restrict `tailscale.exe` discovery to standard machine installation paths with ancestor/file reparse-point checks (removing untrusted `PATH` fallback), expand Tailscale reserved IP filtering, and bound `config.json` reads/writes to 1 MiB with deduplicated corrupt backups.
+- Clear unsubmitted passwords when collapsing forms, switching tabs/filters, or hiding the window; clear stale folder selections on cancel/hide; omit manual path-copy guidance on drive identity verification errors.
+- Harden the setup wizard with restricted DLL search directories (`SetDefaultDllDirectories`), block silent `/S` upgrades over non-standard custom install locations, disable installer downgrades (`allowDowngrades: false`), clarify preserved items on the uninstall cleanup checkbox in all 4 languages, and pin GitHub Actions by commit SHA with `--locked` Cargo checks.
+
 ## [v1.0.0](https://shrimpdev.win/en/programs/tailnet-mount/)
 
 Initial international release for Windows 10 and 11 (x64).
