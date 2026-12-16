@@ -24,7 +24,7 @@ use windows_sys::{
     Win32::{
         Globalization::{CompareStringOrdinal, CSTR_EQUAL},
         Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND},
-        Storage::FileSystem::{GetDriveTypeW, FILE_ATTRIBUTE_REPARSE_POINT},
+        Storage::FileSystem::{GetDriveTypeW, GetLongPathNameW, FILE_ATTRIBUTE_REPARSE_POINT},
         System::{
             Com::CoTaskMemFree,
             LibraryLoader::{
@@ -260,21 +260,37 @@ pub fn shortcut(exe: &Path, kind: Shortcut) -> Result<(), ()> {
     shortcut_in(exe, &known_folder(&id).ok_or(())?)
 }
 
+fn expand_long_path(wide: &[u16]) -> Vec<u16> {
+    let nul = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+    let mut input = Vec::with_capacity(nul + 1);
+    input.extend_from_slice(&wide[..nul]);
+    input.push(0);
+    let mut out = vec![0u16; 32768];
+    let len = unsafe { GetLongPathNameW(input.as_ptr(), out.as_mut_ptr(), out.len() as u32) };
+    if len == 0 || len as usize >= out.len() {
+        input.pop();
+        return input;
+    }
+    out.truncate(len as usize);
+    out
+}
+
 fn matches_target(dest: &Path, exe: &Path) -> windows::core::Result<bool> {
-    let expected: Vec<_> = exe.as_os_str().encode_wide().collect();
-    let mut actual = vec![0u16; 32768];
+    let expected_raw: Vec<_> = exe.as_os_str().encode_wide().collect();
+    let expected = expand_long_path(&expected_raw);
+    let mut actual_raw = vec![0u16; 32768];
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
         let persist: IPersistFile = link.cast()?;
         persist.Load(&HSTRING::from(dest), STGM_READ)?;
-        link.GetPath(&mut actual, null_mut(), 0)?;
-        let len = actual.iter().position(|&c| c == 0).unwrap_or(actual.len());
-        Ok(len == expected.len()
+        link.GetPath(&mut actual_raw, null_mut(), 0)?;
+        let actual = expand_long_path(&actual_raw);
+        Ok(actual.len() == expected.len()
             && CompareStringOrdinal(
                 actual.as_ptr(),
-                len as i32,
+                actual.len() as i32,
                 expected.as_ptr(),
-                len as i32,
+                expected.len() as i32,
                 1,
             ) == CSTR_EQUAL)
     }
