@@ -17,6 +17,7 @@ const browser = [
 ].find(path => path && existsSync(path));
 assert(browser, "Set CHROME_PATH to a local Chrome or Edge executable.");
 
+const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const files = { "index.html": "text/html", "app.js": "text/javascript", "i18n.js": "text/javascript",
   "style.css": "text/css", "app-icon.png": "image/png" };
 const server = createServer(async (req, res) => {
@@ -25,7 +26,9 @@ const server = createServer(async (req, res) => {
   if (!Object.hasOwn(files, file)) return res.writeHead(404).end();
   try {
     const body = await readFile(new URL("../ui/" + file, import.meta.url));
-    res.writeHead(200, { "Content-Type": files[file] }).end(body);
+    const headers = { "Content-Type": files[file] };
+    if (file === "index.html") headers["Content-Security-Policy"] = CSP;
+    res.writeHead(200, headers).end(body);
   } catch {
     res.writeHead(500).end();
   }
@@ -36,13 +39,17 @@ function installMock() {
   const drive = (letter, share) => ({ letter, share, mounted: true, enabled: true, status: "connected",
     total: 512 * 2 ** 30, free: 126.5 * 2 ** 30 });
   const peer = (n, name, mounts) => ({ name, mounts, ip: "100.64.0." + n, id: "device-" + n,
-    online: true, inTailnet: true, os: "windows", smb: true, smbProbeState: "open" });
+    online: true, inTailnet: true, os: "windows", smb: true, smbProbeState: "open",
+    blocked: false, inboundAllowed: false });
   const folder = (name, writable) => ({ name, managed: true, path: "D:\\Shared\\" + name,
     aclStatus: writable ? "drifted" : "verified", canModify: true, readOnly: !writable,
     exposure: writable ? "broader_firewall" : "tailnet_only", otherWriters: writable });
   const initial = {
-    phase: "ready", tailscale: "ok", firewallCleanupPending: false, tailnetId: "sample", appVersion: "1.0.1", selfName: "Studio",
+    phase: "ready", tailscale: "ok", firewallCleanupPending: false, securityStoreBlocked: false,
+    inboundRestrict: false, firewallPolicyStale: false, hostSmb1Enabled: false, hostInsecureGuest: false,
+    tailnetId: "sample", appVersion: "1.1.0", selfName: "Studio",
     selfAccount: "Studio\\Alex", pinned: false, autostart: true, autostartStatus: "registered",
+    blockedPeers: [], inboundAllowedPeers: [], peerAliases: {}, hiddenPeers: [],
     peers: [peer(10, "Office", [drive("Z", "Projects")]), peer(11, "Notebook", [drive("M", "Photos")]),
       { ...peer(12, "Archive", []), online: false, smb: false, smbProbeState: "offline" }],
     myShares: [folder("Documents", false), folder("Media", true)], lastObservedAt: Date.now(),
@@ -109,6 +116,53 @@ function installMock() {
           tailnetReady: true, accountName: data.selfAccount };
         case "get_drive_letters": return Array.from("DEFGHIJKLMNOPQRSTUVWXYZ", letter => ({ letter,
           status: letter === "D" ? "in_use_os" : letter === "M" ? "reserved_app" : "free" }));
+        case "set_peer_blocked": {
+          const p = data.peers.find(item => item.id === args.peerId);
+          if (p) {
+            p.blocked = !!args.blocked;
+            if (p.blocked) { p.inboundAllowed = false; p.smb = false; p.smbProbeState = "blocked"; }
+          }
+          data.blockedPeers = data.blockedPeers.filter(e => e.peerId !== args.peerId);
+          if (args.blocked) {
+            data.blockedPeers.push({ tailnetId: args.tailnetId, peerId: args.peerId, ip: args.ip, name: args.name });
+            data.inboundAllowedPeers = data.inboundAllowedPeers.filter(e => e.peerId !== args.peerId);
+            if (p) for (const m of p.mounts) Object.assign(m, { mounted: false, enabled: false, status: "disconnected" });
+          } else if (p) {
+            p.smb = p.online;
+            p.smbProbeState = p.online ? "open" : "offline";
+          }
+          data.firewallPolicyStale = data.myShares.some(s => s.managed);
+          return { snapshot: snapshot(), unmountedCount: args.blocked ? 1 : 0, openFilesSkipped: [], warnings: [], firewallSyncNeeded: data.firewallPolicyStale };
+        }
+        case "set_inbound_policy": {
+          data.inboundRestrict = !!args.restrict;
+          data.inboundAllowedPeers = structuredClone(args.allowedPeers || []);
+          const allowed = new Set((args.allowedPeers || []).map(e => e.peerId));
+          for (const p of data.peers) p.inboundAllowed = !p.blocked && allowed.has(p.id);
+          data.firewallPolicyStale = data.myShares.some(s => s.managed);
+          return snapshot();
+        }
+        case "sync_firewall_policy":
+          data.firewallPolicyStale = false;
+          return { snapshot: snapshot(), cancelled: false, otherWriters: false, exposure: "tailnet_only", message: "Synced." };
+        case "emergency_lock_shares":
+          data.myShares = data.myShares.filter(s => !s.managed);
+          data.firewallCleanupPending = false;
+          data.firewallPolicyStale = false;
+          return { snapshot: snapshot(), cancelled: false, stoppedShares: 2, closedSessions: 1, firewallRemoved: true, message: "Locked." };
+        case "set_peer_alias":
+          if (args.alias && args.alias.trim()) data.peerAliases[args.peerId] = args.alias.trim();
+          else delete data.peerAliases[args.peerId];
+          return snapshot();
+        case "set_hidden_peers":
+          data.hiddenPeers = [...new Set(args.hiddenPeers || [])];
+          return snapshot();
+        case "set_pinned":
+          data.pinned = !!args.pinned;
+          return snapshot();
+        case "set_autostart":
+          data.autostart = !!args.on;
+          return snapshot();
         case "set_locale": case "hide_window": case "open_external_url": return;
         default: console.error("Unexpected IPC", cmd);
       }
@@ -288,14 +342,14 @@ function inspectLayout() {
       if ((Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05) < 4.5) check(el, "low contrast");
     }
     if (el.matches("button") && el.scrollHeight > el.clientHeight) check(el, "text clipping");
-    const scroll = el.closest("section, .sheet-content, #preferences, #toast-message");
+    const scroll = el.closest(".peer-scroll, .local-scroll, .settings-body, .allow-list, .rule-list, #quick, #setup, #row-ctx, .sheet-content, #toast-message");
     if (!scroll && (box.top < 0 || box.bottom > innerHeight)) check(el, "unreachable action");
     if (scroll) {
       const parent = scroll.getBoundingClientRect();
-      if (box.left < parent.left || box.right > parent.right || box.height > scroll.clientHeight) check(el, "scroll clipping");
+      if (box.left < parent.left || box.right > parent.right || box.height > Math.max(scroll.clientHeight, 60)) check(el, "scroll clipping");
     }
     for (const [other, r] of controls) {
-      if (other.closest("section, .sheet-content, #preferences") !== scroll) continue;
+      if (other.closest(".peer-scroll, .local-scroll, .settings-body, .allow-list, .rule-list, #quick, #setup, #row-ctx, .sheet-content, #toast-message") !== scroll) continue;
       if (Math.min(box.bottom, r.bottom) - Math.max(box.top, r.top) > 1 &&
           Math.min(box.right, r.right) - Math.max(box.left, r.left) > 1) check(el, "overlap with " + other.textContent);
     }
@@ -322,14 +376,37 @@ function valueOf(selector) { return evaluate("document.querySelector(" + JSON.st
 function lastCall(cmd) { return evaluate("calls.findLast(([cmd]) => cmd === " + JSON.stringify(cmd) + ")?.[1]"); }
 async function preferencesFor(lang, theme) {
   await click("#settings");
+  await click("#pref-tab-general");
   await click("#languages [lang=" + lang + "]");
   await click("#themes [data-theme=" + theme + "]");
   assert.deepEqual(await lastCall("set_locale"), { locale: lang });
   assert.equal(await valueOf("header h1"), "TailnetMount");
-  assert.equal(await valueOf("#preferences strong"), "TailnetMount v1.0.1 · GPL-3.0-only");
+  await click("#pref-tab-about");
+  assert.equal(await valueOf("#preferences strong"), "TailnetMount v1.1.0 · GPL-3.0-only");
   if (lang === "ko") assert.equal(await valueOf("[data-i18n=subtitle]"), "Tailscale 공유 폴더 · 네트워크 드라이브");
   assert.deepEqual(await evaluate("[document.documentElement.lang, localStorage.locale, localStorage.theme, getComputedStyle(document.body).backgroundColor]"),
-    [lang, lang, theme, theme === "dark" ? "rgb(16, 20, 30)" : "rgb(246, 247, 251)"]);
+    [lang, lang, theme, theme === "dark" ? "rgb(16, 20, 23)" : "rgb(245, 247, 248)"]);
+}
+async function pressKey(name, code = name, modifiers = 0, vk = 0) {
+  const args = { key: name, code, modifiers, windowsVirtualKeyCode: vk };
+  await cdp("Input.dispatchKeyEvent", { type: "keyDown", ...args });
+  await cdp("Input.dispatchKeyEvent", { type: "keyUp", ...args });
+}
+async function rightClick(selector) {
+  const pos = await evaluate("(() => { const el = document.querySelector(" + JSON.stringify(selector) + "); if (!el || !el.getClientRects().length) return null; el.scrollIntoView({block:'nearest'}); const r = el.getBoundingClientRect(); const x = r.x + Math.min(60, r.width / 2), y = r.y + r.height / 2; return el.contains(document.elementFromPoint(x, y)) && { x, y }; })()");
+  assert(pos, "Cannot right-click " + selector);
+  await cdp("Input.dispatchMouseEvent", { type: "mousePressed", ...pos, button: "right", clickCount: 1 });
+  await cdp("Input.dispatchMouseEvent", { type: "mouseReleased", ...pos, button: "right", clickCount: 1 });
+}
+async function clickMenuItem(prefixExpr) {
+  const ok = await evaluate("(() => { const b = [...document.querySelectorAll('#row-ctx button')].find(b => b.textContent.startsWith(" + prefixExpr + ")); if (!b) return false; b.click(); return true; })()");
+  assert(ok, "Cannot click menu item " + prefixExpr);
+}
+async function inView(selector) {
+  return evaluate("(() => { const r = document.querySelector(" + JSON.stringify(selector) + ").getBoundingClientRect(); return r.top >= 0 && r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight; })()");
+}
+async function checkInnerScrollers() {
+  return evaluate("['remote','local'].every(id => $(id).scrollHeight <= $(id).clientHeight + 1 || $(id).hidden) && document.documentElement.scrollHeight <= innerHeight");
 }
 async function checkAuthWindow() {
   const password = "document.querySelector('.login input[name=pass]')";
@@ -598,7 +675,7 @@ async function run() {
   console.log("PASS · quick open, counts, hide and safe messages");
 
   await preferencesFor("en", "light");
-  assert.equal(await valueOf("#version"), "v1.0.1");
+  assert.equal(await valueOf("#version"), "v1.1.0");
   for (const [selector, target] of [["#website", "website_en"], ["#github", "github"], ["#license", "license"]]) {
     await click(selector);
     assert.deepEqual(await lastCall("open_external_url"), { target });
@@ -666,6 +743,119 @@ async function run() {
   console.log("PASS · force disconnect preserves entry, remove is separate");
   await checkShareResults();
   await checkHardening();
+  // Phase 2 & TailnetDesk-grade UX controls: context menu, red access restriction badges, aliases, hide/undo, 3-tab settings & inner scrolling
+  await evaluate("delete window.listResult; openPeers.clear(); navigator.clipboard.writeText = async text => { window.clip = text; }; resetData()");
+  await click("#remote-tab");
+  // Floating toast never shrinks <main>; zero nested buttons.
+  const mainH = await evaluate("document.querySelector('main').getBoundingClientRect().height");
+  await evaluate("toast('Saved', 'success')");
+  assert.equal(await evaluate("document.querySelector('main').getBoundingClientRect().height"), mainH);
+  await click("#close-toast");
+  assert.equal(await evaluate("document.querySelectorAll('button button').length"), 0);
+  // Expanded peer keeps IP/status visible in header.
+  if (await evaluate("document.querySelector('.peer-head').getAttribute('aria-expanded') !== 'true'")) {
+    await click(".peer-head");
+  }
+  assert(await evaluate("document.querySelector('.peer-head[aria-expanded=true] .meta').getClientRects().length > 0"));
+  // Right-click context menu uses CSSOM positioning (no inline style attribute) and blocks peer with red pill/card.
+  await rightClick(".peer .peer-row-head");
+  assert(await evaluate("rowMenu && !document.querySelector('#row-ctx').hasAttribute('style')"));
+  assert(await inView("#row-ctx"));
+  await click("#ctx-block");
+  await until("document.querySelector('#sheet').open");
+  await click("#confirm");
+  await until("!document.querySelector('#sheet').open");
+  assert.deepEqual(await lastCall("set_peer_blocked"), { ip: "100.64.0.10", peerId: "device-10", tailnetId: "sample", name: "Office", blocked: true });
+  assert.equal(await evaluate("document.querySelector('.peer').classList.contains('is-blocked') && !document.querySelector('.peer .access-pill.danger').hidden"), true);
+  assert.equal(await evaluate("document.querySelector('#quick').hidden"), false);
+  assert.equal(await evaluate("document.querySelectorAll('#quick .drive').length"), 1);
+  await click("#close-toast");
+  await click(".blocked-bar button");
+  await until("!data.peers[0].blocked");
+  assert.deepEqual(await lastCall("set_peer_blocked"), { ip: "100.64.0.10", peerId: "device-10", tailnetId: "sample", name: "Office", blocked: false });
+  await click("#close-toast");
+  // Alias, IP copy, and hide/bulk-hide with Undo + #hidden-bar.
+  await click(".peer-more");
+  await clickMenuItem("t('aliasSet')");
+  await until("sheet.open && document.activeElement.id === 'peer-alias'");
+  await cdp("Input.insertText", { text: " WorkPC " });
+  await click("#confirm");
+  await until("!sheet.open && data.peerAliases['device-10'] === 'WorkPC'");
+  assert.equal(await valueOf(".peer .truncate"), "WorkPC");
+  await click("#close-toast");
+  await click(".peer-more");
+  await clickMenuItem("t('aliasReset')");
+  await until("!data.peerAliases['device-10']");
+  await click("#close-toast");
+  await click(".peer-more");
+  await clickMenuItem("t('copyIp')");
+  assert.equal(await evaluate("window.clip"), "100.64.0.10");
+  await click("#close-toast");
+  await evaluate("[...peers.values()].find(v => v.p.id === 'device-12').more.click()");
+  await clickMenuItem("t('hidePeer')");
+  await until("data.hiddenPeers.length === 1 && !$('hidden-bar').hidden && !$('toast-action').hidden");
+  await click("#toast-action");
+  await until("data.hiddenPeers.length === 0");
+  await click(".peer-more");
+  await clickMenuItem("t('hideOffline', 1)");
+  await until("data.hiddenPeers.length === 1");
+  await click("#close-toast");
+  await click("#hidden-toggle");
+  assert(await evaluate("$('hidden-toggle').getAttribute('aria-expanded') === 'true'"));
+  await click("#hidden-restore-all");
+  await until("data.hiddenPeers.length === 0");
+  await evaluate("$('toast').hidden = true");
+  // Context-menu allow from off-state never silently resurrects hidden past entries; when already restricted it preserves active entries; IPv6-only peers hide security shortcuts.
+  await evaluate("update({ inboundRestrict: false, inboundAllowedPeers: [{ tailnetId: 'sample', peerId: 'stale-gone', ip: '100.64.0.99', name: 'Stale' }] })");
+  await click(".peer-more");
+  await click("#ctx-allow");
+  await until("data.inboundRestrict");
+  assert.deepEqual((await lastCall("set_inbound_policy")).allowedPeers.map(e => e.peerId), ["device-10"]);
+  await click("#close-toast");
+  await evaluate("update({ peers: [...data.peers, { name: 'IPv6Box', mounts: [], ip: '', id: 'device-v6', online: true, inTailnet: true, ipv6Only: true, os: 'linux', smb: false, smbProbeState: 'unknown', blocked: false, inboundAllowed: false }] })");
+  await evaluate("[...peers.values()].find(v => v.p.id === 'device-v6').more.click()");
+  assert.equal(await evaluate("!document.querySelector('#ctx-block') && !document.querySelector('#ctx-allow')"), true);
+  await evaluate("closeRowMenu(); resetData()");
+  // Local Share compact security bar, 3-tab Settings (Security / General / About), offline/gone rules, host SMB warnings, DPAPI lock & emergency lock.
+  await click("#local-tab");
+  await evaluate("update({ hostSmb1Enabled: true, hostInsecureGuest: true, blockedPeers: [{ tailnetId: 'sample', peerId: 'device-90', ip: '100.64.0.90', name: 'Sold-Tablet' }] })");
+  assert.equal(await evaluate("document.querySelector('#host-security').hidden"), false);
+  assert.equal(await evaluate("document.querySelector('#settings').classList.contains('has-warn')"), true);
+  assert(await checkInnerScrollers());
+  await click("#open-security-settings");
+  await until("preferences.open && document.querySelector('#peer-rules').children.length === 1");
+  await evaluate("[...$('peer-rules').children].find(r => r.textContent.includes('Sold-Tablet')).querySelector('button').click()");
+  await until("data.blockedPeers.length === 0");
+  await click("#close-toast");
+  await click("#inbound-restrict");
+  await until("!document.querySelector('#inbound-peers').hidden && !document.querySelector('#firewall-stale').hidden");
+  assert.equal(await evaluate("calls.filter(([c]) => c === 'set_inbound_policy').at(-1)[1].restrict"), true);
+  await click("#close-toast");
+  await click("#pref-tab-general");
+  await click("#pref-autostart");
+  await until("!data.autostart && !$('autostart').checked");
+  await click("#pref-pin");
+  await until("data.pinned && $('pin').getAttribute('aria-pressed') === 'true'");
+  await click("#close-toast");
+  await click("#pref-tab-security");
+  await click("#close-settings");
+  await click("#sync-firewall");
+  await until("document.querySelector('#firewall-stale').hidden");
+  assert.equal(await evaluate("calls.some(([c]) => c === 'sync_firewall_policy')"), true);
+  await click("#close-toast");
+  await evaluate("update({ securityStoreBlocked: true })");
+  assert.equal(await evaluate("!document.querySelector('#local-security-blocked').hidden && document.querySelector('#add').disabled"), true);
+  assert.equal(await evaluate("document.querySelector('#managed .card .outline').disabled && !document.querySelector('#managed .card .danger').disabled"), true);
+  await evaluate("update({ securityStoreBlocked: false })");
+  await click("#settings");
+  await click("#settings-emergency-lock");
+  await until("document.querySelector('#sheet').open && !preferences.open");
+  await click("#confirm");
+  await until("!document.querySelector('#sheet').open && document.querySelector('#managed-count').textContent === '0'");
+  assert.equal(await evaluate("calls.some(([c]) => c === 'emergency_lock_shares')"), true);
+  await click("#close-toast");
+  await click("#remote-tab");
+  console.log("PASS · context menu, red access badges, aliases, hide/undo, 3-tab settings, host SMB warnings, DPAPI lock & emergency lock");
 
   await evaluate("resetData(); window.listResult = { status:'error', code:1326, message:'Untranslated' }; Object.assign(data.peers[0].mounts[0], { status:'auth_paused', errorCode:1326, error:'Untranslated' }); update()");
   await click("#refresh");

@@ -3,6 +3,7 @@
 mod config;
 mod engine;
 mod i18n;
+mod security;
 mod sharing;
 mod smb;
 mod tailscale;
@@ -426,6 +427,12 @@ fn unverified_list() -> ShareList {
     }
 }
 fn share_list(engine: &Engine, ip: &str) -> ShareList {
+    if let Err(message) = engine.ensure_peer_allowed(ip) {
+        return ShareList::Error {
+            message,
+            code: None,
+        };
+    }
     let Some(identity) = engine.verified_identity(ip) else {
         return unverified_list();
     };
@@ -584,6 +591,12 @@ async fn login(
         let e = app.state::<SharedEngine>();
         let peer = e.peer_gate(&ip);
         let gate = lock_safe(&peer);
+        if let Err(message) = e.ensure_peer_allowed(&ip) {
+            return Ok(LoginResponse::Error {
+                message,
+                code: None,
+            });
+        }
         let Some(identity) = login_selection(
             e.verified_identity(&ip),
             peer_id.as_deref(),
@@ -980,6 +993,9 @@ fn remove_managed(
         share_exists: false,
         firewall_removed: false,
         warning: None,
+        stopped_shares_count: 0,
+        closed_sessions_count: 0,
+        stopped_share_names: Vec::new(),
     })
 }
 
@@ -1124,7 +1140,9 @@ async fn create_share(
             return Err(tr(Msg::SharePending).into());
         }
         share_action(&app, &name, |e| {
+            e.ensure_security_ready()?;
             let ip = e.self_tailnet_ip().ok_or(tr(Msg::NotReady))?;
+            let plan = e.firewall_plan();
             let identity = validate::inspect_folder_identity(Path::new(&path))?;
             if lock_safe(&PICKED).as_ref() != Some(&identity) {
                 return Err(tr(Msg::SelectionChanged).into());
@@ -1170,9 +1188,13 @@ async fn create_share(
                 &ip,
                 read_only,
                 allow_broader.unwrap_or(false),
+                &plan,
             );
             match &result {
-                Ok(_) => reset_selection(),
+                Ok(_) => {
+                    reset_selection();
+                    let _ = e.record_applied_firewall(Some(plan.fingerprint()));
+                }
                 Err(error) if creation_aborted(error) => e.set_pending_share(None)?,
                 // A failed verification can follow a successful Windows mutation.
                 Err(_) => {}
@@ -1192,6 +1214,7 @@ async fn set_share_mode(
 ) -> Result<ShareActionResponse, String> {
     blocking(move || {
         share_action(&app, &name, |e| {
+            e.ensure_security_ready()?;
             let mut saved = managed_record(e, &name)?;
             let live = smb::inspect_local_shares().map_err(smb::err_text)?;
             check_folder(
@@ -1199,6 +1222,7 @@ async fn set_share_mode(
                 find_share(&live, &name).ok_or(tr(Msg::MissingManagedShare))?,
             )?;
             let ip = e.self_tailnet_ip().ok_or(tr(Msg::NotReady))?;
+            let plan = e.firewall_plan();
             let result = sharing::set_read_only(
                 &name,
                 &saved.path,
@@ -1206,7 +1230,11 @@ async fn set_share_mode(
                 &ip,
                 read_only,
                 allow_broader.unwrap_or(false),
+                &plan,
             );
+            if result.is_ok() {
+                let _ = e.record_applied_firewall(Some(plan.fingerprint()));
+            }
             saved.read_only = read_only;
             Ok((Some(saved), result))
         })
@@ -1239,6 +1267,9 @@ async fn remove_share(
                         app.state::<RefreshQueue>().request(true);
                         return Err(format!("{} {error}", tr(Msg::ShareSaveFailed)));
                     }
+                    if outcome.firewall_removed {
+                        let _ = e.record_applied_firewall(None);
+                    }
                 }
             }
             Ok((None, result))
@@ -1264,6 +1295,7 @@ async fn retry_firewall_cleanup(app: AppHandle) -> Result<ShareActionResponse, S
         match sharing::cleanup_firewall_only() {
             Ok(outcome) if outcome.firewall_removed && !outcome.share_exists => {
                 e.set_firewall_cleanup_pending(false)?;
+                let _ = e.record_applied_firewall(None);
             }
             Ok(_) => return Err(tr(Msg::FirewallCleanupPending).into()),
             Err(error) => return share_interruption(e.snapshot(), error),
@@ -1288,6 +1320,163 @@ async fn retry_firewall_cleanup(app: AppHandle) -> Result<ShareActionResponse, S
     .await
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PeerBlockResponse {
+    unmounted_count: usize,
+    open_files_skipped: Vec<String>,
+    warnings: Vec<String>,
+    firewall_sync_needed: bool,
+    snapshot: Snapshot,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EmergencyLockResponse {
+    cancelled: bool,
+    stopped_shares: u32,
+    closed_sessions: u32,
+    firewall_removed: bool,
+    snapshot: Snapshot,
+    message: String,
+}
+
+#[tauri::command]
+async fn set_peer_blocked(
+    app: AppHandle,
+    ip: String,
+    peer_id: String,
+    tailnet_id: String,
+    name: String,
+    blocked: bool,
+) -> Result<PeerBlockResponse, String> {
+    blocking(move || {
+        let out = app.state::<SharedEngine>().set_peer_blocked(
+            &ip,
+            &peer_id,
+            &tailnet_id,
+            &name,
+            blocked,
+        )?;
+        let snapshot = applied(&app).snapshot;
+        Ok(PeerBlockResponse {
+            unmounted_count: out.unmounted_count,
+            open_files_skipped: out.open_files_skipped,
+            warnings: out.warnings,
+            firewall_sync_needed: out.firewall_sync_needed,
+            snapshot,
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn set_inbound_policy(
+    app: AppHandle,
+    restrict: bool,
+    allowed_peers: Vec<security::PeerPolicyEntry>,
+) -> Result<Snapshot, String> {
+    blocking(move || {
+        app.state::<SharedEngine>()
+            .set_inbound_policy(restrict, allowed_peers)?;
+        Ok(applied(&app).snapshot)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn sync_firewall_policy(app: AppHandle) -> Result<ShareActionResponse, String> {
+    blocking(move || {
+        let exclusive = exclusive_share()?;
+        let open = KeepOpenGuard::new();
+        let e = app.state::<SharedEngine>();
+        e.ensure_writable()?;
+        e.ensure_security_ready()?;
+        let live = smb::inspect_local_shares().map_err(smb::err_text)?;
+        if !e.has_any_managed_shares(&live) {
+            return Err(tr(Msg::NoSharesToSync).into());
+        }
+        let ip = e.self_tailnet_ip().ok_or(tr(Msg::NotReady))?;
+        let plan = e.firewall_plan();
+        let outcome = match sharing::sync_firewall(&ip, &plan) {
+            Ok(val) => val,
+            Err(error) => return share_interruption(e.snapshot(), error),
+        };
+        e.record_applied_firewall(Some(plan.fingerprint()))?;
+        drop(open);
+        drop(exclusive);
+        let mut message = tr(Msg::FirewallSynced).to_owned();
+        if refresh_delayed(&app) {
+            message.push(' ');
+            message.push_str(tr(Msg::Delayed));
+        }
+        Ok(ShareActionResponse {
+            needs_confirm: None,
+            open_files_count: None,
+            cancelled: false,
+            snapshot: e.snapshot(),
+            exposure: outcome.exposure,
+            other_writers: false,
+            message,
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn emergency_lock_shares(app: AppHandle) -> Result<EmergencyLockResponse, String> {
+    blocking(move || {
+        let exclusive = exclusive_share()?;
+        let open = KeepOpenGuard::new();
+        let e = app.state::<SharedEngine>();
+        let targets = e.managed_lock_targets();
+        let outcome = match sharing::emergency_lock(&targets) {
+            Ok(val) => val,
+            Err(sharing::ShareError::Cancelled) => {
+                return Ok(EmergencyLockResponse {
+                    cancelled: true,
+                    stopped_shares: 0,
+                    closed_sessions: 0,
+                    firewall_removed: false,
+                    snapshot: e.snapshot(),
+                    message: tr(Msg::ShareCancelled).into(),
+                });
+            }
+            Err(sharing::ShareError::Timeout) => return Err(tr(Msg::ShareTimeout).into()),
+            Err(sharing::ShareError::Failed(msg)) => return Err(msg),
+            Err(_) => return Err(tr(Msg::ResultError).into()),
+        };
+        let mut message = outcome.warning.unwrap_or_else(|| {
+            if outcome.firewall_removed {
+                tr(Msg::EmergencyLocked).to_owned()
+            } else {
+                tr(Msg::EmergencyLockPartial).to_owned()
+            }
+        });
+        if let Err(err) =
+            e.clear_stopped_shares(&outcome.stopped_share_names, outcome.firewall_removed)
+        {
+            message.push(' ');
+            message.push_str(&err);
+        }
+        drop(open);
+        drop(exclusive);
+        if refresh_delayed(&app) {
+            message.push(' ');
+            message.push_str(tr(Msg::Delayed));
+        }
+        Ok(EmergencyLockResponse {
+            cancelled: false,
+            stopped_shares: outcome.stopped_shares_count,
+            closed_sessions: outcome.closed_sessions_count,
+            firewall_removed: outcome.firewall_removed,
+            snapshot: e.snapshot(),
+            message,
+        })
+    })
+    .await
+}
+
 #[tauri::command]
 async fn set_autostart(app: AppHandle, on: bool) -> Result<Snapshot, String> {
     blocking(move || {
@@ -1303,6 +1492,32 @@ fn set_pinned(app: AppHandle, pinned: bool) -> Snapshot {
     let _ = app.emit("state", &snap);
     snap
 }
+
+#[tauri::command]
+async fn set_peer_alias(
+    app: AppHandle,
+    peer_id: String,
+    alias: Option<String>,
+) -> Result<Snapshot, String> {
+    blocking(move || {
+        let snap = app
+            .state::<SharedEngine>()
+            .set_peer_alias(&peer_id, alias.as_deref())?;
+        let _ = app.emit("state", &snap);
+        Ok(snap)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn set_hidden_peers(app: AppHandle, hidden_peers: Vec<String>) -> Result<Snapshot, String> {
+    blocking(move || {
+        let snap = app.state::<SharedEngine>().set_hidden_peers(hidden_peers)?;
+        let _ = app.emit("state", &snap);
+        Ok(snap)
+    })
+    .await
+}
 #[tauri::command]
 fn hide_window(app: AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
@@ -1317,6 +1532,7 @@ fn quit(app: AppHandle) {
 
 struct TrayItems {
     open: MenuItem<tauri::Wry>,
+    emergency_lock: MenuItem<tauri::Wry>,
     quit: MenuItem<tauri::Wry>,
 }
 
@@ -1342,7 +1558,13 @@ fn apply_locale<E>(
 #[tauri::command]
 fn set_locale(app: AppHandle, locale: String) -> Result<(), String> {
     let items = app.try_state::<TrayItems>().ok_or(tr(Msg::InternalError))?;
-    apply_locale(
+    let previous = i18n::current();
+    let next = i18n::parse(&locale);
+    items
+        .emergency_lock
+        .set_text(Msg::EmergencyLockTray.text(next))
+        .map_err(|_| tr(Msg::InternalError))?;
+    let res = apply_locale(
         &locale,
         |text| items.open.set_text(text),
         |text| items.quit.set_text(text),
@@ -1350,8 +1572,13 @@ fn set_locale(app: AppHandle, locale: String) -> Result<(), String> {
             let snapshot = app.state::<SharedEngine>().localized_snapshot();
             app.emit("state", &snapshot)
         },
-    )
-    .map_err(|_| tr(Msg::InternalError).into())
+    );
+    if res.is_err() {
+        let _ = items
+            .emergency_lock
+            .set_text(Msg::EmergencyLockTray.text(previous));
+    }
+    res.map_err(|_| tr(Msg::InternalError).into())
 }
 
 #[tauri::command]
@@ -1485,7 +1712,39 @@ fn run_cli(args: &[String]) -> bool {
     true
 }
 
+fn clear_webview_environment() {
+    // Called on the initial thread before starting worker threads or WebView2.
+    for (key, _) in std::env::vars_os() {
+        if key
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("WEBVIEW2_")
+        {
+            std::env::remove_var(key);
+        }
+    }
+}
+
+fn harden_dll_search() -> std::io::Result<()> {
+    use windows_sys::Win32::System::LibraryLoader::{
+        SetDefaultDllDirectories, SetDllDirectoryW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
+    // Restrict dynamic DLL loads to System32 and exclude the working directory.
+    unsafe {
+        if SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) == 0
+            || SetDllDirectoryW([0u16].as_ptr()) == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 fn main() {
+    clear_webview_environment();
+    if harden_dll_search().is_err() {
+        std::process::exit(1);
+    }
     i18n::init();
     let args: Vec<String> = std::env::args_os()
         .map(|s| s.to_string_lossy().into_owned())
@@ -1527,11 +1786,17 @@ fn main() {
             pick_share_folder,
             clear_picked_share,
             retry_firewall_cleanup,
+            set_peer_blocked,
+            set_inbound_policy,
+            sync_firewall_policy,
+            emergency_lock_shares,
             create_share,
             set_share_mode,
             remove_share,
             set_autostart,
             set_pinned,
+            set_peer_alias,
+            set_hidden_peers,
             hide_window,
             quit
         ])
@@ -1572,10 +1837,18 @@ fn main() {
         })
         .setup(move |app| {
             let open = MenuItem::with_id(app, "open", tr(Msg::Open), true, None::<&str>)?;
+            let emergency_lock = MenuItem::with_id(
+                app,
+                "emergency_lock",
+                tr(Msg::EmergencyLockTray),
+                true,
+                None::<&str>,
+            )?;
             let quit_item = MenuItem::with_id(app, "quit", tr(Msg::Quit), true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open, &quit_item])?;
+            let menu = Menu::with_items(app, &[&open, &emergency_lock, &quit_item])?;
             app.manage(TrayItems {
                 open,
+                emergency_lock,
                 quit: quit_item,
             });
             let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png"))
@@ -1594,6 +1867,12 @@ fn main() {
                         if let Some(win) = app.get_webview_window("main") {
                             show_flyout_with_grace(&win, false, MANUAL_SHOW_GRACE);
                         }
+                    }
+                    "emergency_lock" => {
+                        if let Some(win) = app.get_webview_window("main") {
+                            show_flyout_with_grace(&win, false, MANUAL_SHOW_GRACE);
+                        }
+                        let _ = app.emit("open-emergency-lock", ());
                     }
                     "quit" => app.exit(0),
                     _ => {}
@@ -1948,5 +2227,10 @@ mod tests {
         let value = serde_json::to_value(LoginResponse::failure(1219)).unwrap();
         assert_eq!(value["status"], "conflict");
         assert_eq!(value["code"], 1219);
+    }
+
+    #[test]
+    fn dll_search_hardening_succeeds() {
+        harden_dll_search().unwrap();
     }
 }

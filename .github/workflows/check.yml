@@ -18,8 +18,11 @@ jobs:
         with:
           node-version: 22
 
+      - name: Check browser, logging and lockfile security policies
+        run: python -B scripts/check-policy.py
+
       - name: Install frontend tools
-        run: npm ci
+        run: npm ci --ignore-scripts --no-audit --no-fund
 
       - name: Check translations
         run: node --check ui/i18n.js

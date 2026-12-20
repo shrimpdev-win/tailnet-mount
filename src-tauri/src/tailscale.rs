@@ -2,18 +2,36 @@
 use crate::i18n::Msg;
 use crate::validate;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::{self, Read};
 use std::net::Ipv6Addr;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::{Command, Stdio};
+use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
-use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, FILE_ATTRIBUTE_REPARSE_POINT};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Security::Cryptography::{
+    szOID_COMMON_NAME, szOID_ORGANIZATION_NAME, CertGetNameStringW, CERT_CONTEXT,
+    CERT_NAME_ATTR_TYPE,
+};
+use windows_sys::Win32::Security::WinTrust::{
+    WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData, WinVerifyTrustEx,
+    WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO,
+    WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_FILE, WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT,
+    WTD_REVOKE_WHOLECHAIN, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, GetDriveTypeW, GetFileInformationByHandle, GetFinalPathNameByHandleW,
+    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, OPEN_EXISTING,
+};
 use winreg::{
     enums::{HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_WOW64_32KEY, KEY_WOW64_64KEY},
     RegKey,
@@ -40,6 +58,14 @@ struct Node {
     os: String,
     #[serde(default)]
     online: bool,
+    #[serde(default)]
+    expired: bool,
+    #[serde(default)]
+    key_expiry: Option<String>,
+    #[serde(default)]
+    sharee_node: bool,
+    #[serde(default)]
+    tailnet_name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -142,6 +168,13 @@ fn install_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+fn has_dot_segment(path: &Path) -> bool {
+    path.as_os_str()
+        .to_string_lossy()
+        .split(['\\', '/'])
+        .any(|seg| matches!(seg, "." | ".."))
+}
+
 fn trusted_binary(
     dir: &Path,
     bin: &Path,
@@ -149,7 +182,11 @@ fn trusted_binary(
 ) -> io::Result<bool> {
     if !local_path(dir)
         || !local_path(bin)
-        || dir.components().any(|c| matches!(c, Component::ParentDir))
+        || has_dot_segment(dir)
+        || has_dot_segment(bin)
+        || dir
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
     {
         return Ok(false);
     }
@@ -166,24 +203,178 @@ fn trusted_binary(
     Ok(true)
 }
 
-fn exe() -> Result<PathBuf, TsError> {
-    find_exe(install_dirs(), |dir, bin| {
-        trusted_binary(dir, bin, |path| {
-            let m = std::fs::symlink_metadata(path)?;
-            Ok((m.is_dir(), m.is_file(), m.file_attributes()))
-        })
-    })
+fn is_tailscale_publisher(name: Option<&str>) -> bool {
+    matches!(
+        name,
+        Some("Tailscale Inc." | "Tailscale Inc" | "Tailscale, Inc.")
+    )
 }
 
-fn find_exe(
+unsafe fn cert_attr_name(cert: *const CERT_CONTEXT, oid: *const u8) -> Option<String> {
+    let mut buf = [0u16; 256];
+    let n = CertGetNameStringW(
+        cert,
+        CERT_NAME_ATTR_TYPE,
+        0,
+        oid.cast(),
+        buf.as_mut_ptr(),
+        buf.len() as u32,
+    ) as usize;
+    (n > 1 && n < buf.len())
+        .then(|| String::from_utf16(&buf[..n - 1]).ok())
+        .flatten()
+}
+
+const CERT_E_REVOCATION_FAILURE: i32 = 0x800B_010Eu32 as i32;
+const CRYPT_E_REVOCATION_OFFLINE: i32 = 0x8009_2013u32 as i32;
+
+fn verify_trust_once(
+    path: &Path,
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    cache_only: bool,
+) -> (i32, bool) {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut file: WINTRUST_FILE_INFO = unsafe { std::mem::zeroed() };
+    file.cbStruct = std::mem::size_of::<WINTRUST_FILE_INFO>() as u32;
+    file.pcwszFilePath = wide.as_ptr();
+    file.hFile = handle;
+
+    let mut trust: WINTRUST_DATA = unsafe { std::mem::zeroed() };
+    trust.cbStruct = std::mem::size_of::<WINTRUST_DATA>() as u32;
+    trust.dwUIChoice = WTD_UI_NONE;
+    trust.fdwRevocationChecks = WTD_REVOKE_WHOLECHAIN;
+    trust.dwUnionChoice = WTD_CHOICE_FILE;
+    trust.Anonymous = WINTRUST_DATA_0 { pFile: &mut file };
+    trust.dwStateAction = WTD_STATEACTION_VERIFY;
+    trust.dwProvFlags = WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT
+        | if cache_only {
+            WTD_CACHE_ONLY_URL_RETRIEVAL
+        } else {
+            0
+        };
+
+    let mut policy = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    // Verify and close operate on the same WINTRUST_DATA; signer pointers stay
+    // inside this block and are never dereferenced after WTD_STATEACTION_CLOSE.
+    unsafe {
+        let status = WinVerifyTrustEx(INVALID_HANDLE_VALUE, &mut policy, &mut trust);
+        let verified = if status == 0 {
+            let data = WTHelperProvDataFromStateData(trust.hWVTStateData);
+            let signer = if data.is_null() {
+                null_mut()
+            } else {
+                WTHelperGetProvSignerFromChain(data, 0, 0, 0)
+            };
+            if !signer.is_null() && (*signer).csCertChain > 0 && !(*signer).pasCertChain.is_null() {
+                let cert = (*(*signer).pasCertChain).pCert;
+                if cert.is_null() {
+                    false
+                } else {
+                    let cn = cert_attr_name(cert, szOID_COMMON_NAME);
+                    let org = cert_attr_name(cert, szOID_ORGANIZATION_NAME);
+                    is_tailscale_publisher(cn.as_deref()) && is_tailscale_publisher(org.as_deref())
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        trust.dwStateAction = WTD_STATEACTION_CLOSE;
+        WinVerifyTrustEx(INVALID_HANDLE_VALUE, &mut policy, &mut trust);
+        (status, verified)
+    }
+}
+
+fn signed_by_tailscale_handle(path: &Path, handle: windows_sys::Win32::Foundation::HANDLE) -> bool {
+    let (status, verified) = verify_trust_once(path, handle, true);
+    if verified {
+        return true;
+    }
+    // On a cold CRL cache, retry revocation lookup online once; never retry CERT_E_REVOKED.
+    if matches!(
+        status,
+        CERT_E_REVOCATION_FAILURE | CRYPT_E_REVOCATION_OFFLINE
+    ) {
+        return verify_trust_once(path, handle, false).1;
+    }
+    false
+}
+
+fn open_verified_binary(dir: &Path, bin: &Path) -> io::Result<Option<OwnedHandle>> {
+    if !trusted_binary(dir, bin, |path| {
+        let m = std::fs::symlink_metadata(path)?;
+        Ok((m.is_dir(), m.is_file(), m.file_attributes()))
+    })? {
+        return Ok(None);
+    }
+    let wide: Vec<u16> = bin.as_os_str().encode_wide().chain(Some(0)).collect();
+    // Hold FILE_SHARE_READ only so no writer/deleter can replace the binary between
+    // WinVerifyTrustEx and Command::spawn.
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        )
+    };
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &mut info) } == 0
+        || info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    {
+        return Ok(None);
+    }
+    let mut buf = vec![0u16; 32768];
+    let n = unsafe {
+        GetFinalPathNameByHandleW(
+            handle.as_raw_handle(),
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            0,
+        )
+    } as usize;
+    if n == 0 || n >= buf.len() {
+        return Ok(None);
+    }
+    let Ok(final_path) = String::from_utf16(&buf[..n]) else {
+        return Ok(None);
+    };
+    let Some(clean_final) = final_path.strip_prefix(r"\\?\") else {
+        return Ok(None);
+    };
+    let Some(bin_str) = bin.to_str() else {
+        return Ok(None);
+    };
+    if !clean_final.eq_ignore_ascii_case(bin_str) {
+        return Ok(None);
+    }
+    if !signed_by_tailscale_handle(bin, handle.as_raw_handle()) {
+        return Ok(None);
+    }
+    Ok(Some(handle))
+}
+
+fn exe() -> Result<(PathBuf, OwnedHandle), TsError> {
+    find_exe_with(install_dirs(), open_verified_binary)
+}
+
+fn find_exe_with<T>(
     dirs: impl IntoIterator<Item = PathBuf>,
-    mut check: impl FnMut(&Path, &Path) -> io::Result<bool>,
-) -> Result<PathBuf, TsError> {
+    mut check: impl FnMut(&Path, &Path) -> io::Result<Option<T>>,
+) -> Result<(PathBuf, T), TsError> {
     let mut saw_access_denied = false;
     for dir in dirs {
         let bin = dir.join("tailscale.exe");
         match check(&dir, &bin) {
-            Ok(true) => return Ok(bin),
+            Ok(Some(guard)) => return Ok((bin, guard)),
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
                 saw_access_denied = true;
             }
@@ -195,6 +386,14 @@ fn find_exe(
     } else {
         Err(TsError::Missing)
     }
+}
+
+#[cfg(test)]
+fn find_exe(
+    dirs: impl IntoIterator<Item = PathBuf>,
+    mut check: impl FnMut(&Path, &Path) -> io::Result<bool>,
+) -> Result<PathBuf, TsError> {
+    find_exe_with(dirs, |dir, bin| Ok(check(dir, bin)?.then_some(()))).map(|(bin, ())| bin)
 }
 
 fn display_name(n: &Node) -> String {
@@ -224,7 +423,182 @@ fn ipv6(n: &Node) -> Option<String> {
         .map(|addr| addr.to_string())
 }
 
+fn parse_digits(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok()?.parse().ok()
+}
+
+fn days_in_month(year: i32, month: u32) -> u32 {
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = i64::from(month);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Returns `Ok(None)` for Go's zero time (key expiry disabled) and `Ok(Some(unix))` otherwise.
+fn parse_rfc3339_key_expiry(raw: &str) -> Result<Option<i64>, ()> {
+    let s = raw.trim();
+    let b = s.as_bytes();
+    if b.len() < 20
+        || !b.is_ascii()
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return Err(());
+    }
+    let year = parse_digits(&b[0..4]).ok_or(())? as i32;
+    let month = parse_digits(&b[5..7]).ok_or(())?;
+    let day = parse_digits(&b[8..10]).ok_or(())?;
+    let hour = parse_digits(&b[11..13]).ok_or(())?;
+    let min = parse_digits(&b[14..16]).ok_or(())?;
+    let sec = parse_digits(&b[17..19]).ok_or(())?;
+    if year < 1
+        || !(1..=12).contains(&month)
+        || day < 1
+        || day > days_in_month(year, month)
+        || hour > 23
+        || min > 59
+        || sec > 60
+    {
+        return Err(());
+    }
+    let mut rest = &b[19..];
+    let mut frac_all_zero = true;
+    if let Some(after_dot) = rest.strip_prefix(b".") {
+        let frac_len = after_dot.iter().take_while(|c| c.is_ascii_digit()).count();
+        if frac_len == 0 {
+            return Err(());
+        }
+        frac_all_zero = after_dot[..frac_len].iter().all(|&c| c == b'0');
+        rest = &after_dot[frac_len..];
+    }
+    let (offset, zero_tz) = match rest {
+        [b'Z' | b'z'] => (0i64, true),
+        [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] => {
+            let oh = parse_digits(&[*h1, *h2]).ok_or(())?;
+            let om = parse_digits(&[*m1, *m2]).ok_or(())?;
+            if oh > 23 || om > 59 {
+                return Err(());
+            }
+            let total = i64::from(oh) * 3600 + i64::from(om) * 60;
+            if *sign == b'+' {
+                (total, total == 0)
+            } else {
+                (-total, false)
+            }
+        }
+        _ => return Err(()),
+    };
+    if year == 1
+        && month == 1
+        && day == 1
+        && hour == 0
+        && min == 0
+        && sec == 0
+        && frac_all_zero
+        && zero_tz
+    {
+        return Ok(None);
+    }
+    let days = days_from_civil(i64::from(year), month, day);
+    let secs = days
+        .checked_mul(86_400)
+        .and_then(|v| {
+            v.checked_add(i64::from(hour) * 3600 + i64::from(min) * 60 + i64::from(sec.min(59)))
+        })
+        .and_then(|v| v.checked_sub(offset))
+        .ok_or(())?;
+    Ok(Some(secs))
+}
+
+fn is_key_expired(node: &Node, now_unix: i64) -> bool {
+    if node.expired {
+        return true;
+    }
+    let Some(raw) = node
+        .key_expiry
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    match parse_rfc3339_key_expiry(raw) {
+        Ok(None) => false,
+        Ok(Some(expiry)) => expiry <= now_unix,
+        Err(()) => true,
+    }
+}
+
+fn strip_single_dot(s: &str) -> &str {
+    let trimmed = s.trim();
+    trimmed.strip_suffix('.').unwrap_or(trimmed)
+}
+
+fn dns_domain(dns: &str) -> Option<&str> {
+    let stripped = strip_single_dot(dns);
+    if stripped.ends_with('.') {
+        return None;
+    }
+    stripped
+        .split_once('.')
+        .filter(|(host, domain)| !host.is_empty() && !domain.is_empty())
+        .map(|(_, domain)| domain)
+}
+
+fn same_tailnet_domain(dns: &str, suffix: &str) -> bool {
+    let suffix = strip_single_dot(suffix);
+    !suffix.is_empty()
+        && !suffix.ends_with('.')
+        && dns_domain(dns).is_some_and(|domain| domain.eq_ignore_ascii_case(suffix))
+}
+
+fn all_node_ips(n: &Node) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let Some(ips) = n.ips.as_ref() else {
+        return out;
+    };
+    for raw in ips {
+        if validate::is_tailscale_ip(raw) {
+            out.insert(raw.clone());
+        } else if let Ok(addr) = raw.parse::<Ipv6Addr>() {
+            if addr.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0] {
+                out.insert(addr.to_string());
+            }
+        }
+    }
+    out
+}
+
 fn parse_status(bytes: &[u8]) -> Result<Tailnet, TsError> {
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .ok_or(TsError::ParseError)?;
+    parse_status_at(bytes, now_unix)
+}
+
+fn parse_status_at(bytes: &[u8], now_unix: i64) -> Result<Tailnet, TsError> {
     let st: Status = serde_json::from_slice(bytes).map_err(|_| TsError::ParseError)?;
     match st.backend_state.as_str() {
         "Running" => {}
@@ -233,20 +607,85 @@ fn parse_status(bytes: &[u8]) -> Result<Tailnet, TsError> {
         "Stopped" | "NoState" => return Err(TsError::Stopped(Msg::Stopped)),
         _ => return Err(TsError::ParseError),
     }
+    let local = st.self_node.as_ref().ok_or(TsError::ParseError)?;
+    if is_key_expired(local, now_unix) {
+        return Err(TsError::NeedsLogin);
+    }
     let net = st.current_tailnet.ok_or(TsError::ParseError)?;
+    let expected_name = strip_single_dot(&net.name).to_owned();
+    let expected_suffix = if !net.suffix.trim().is_empty() {
+        strip_single_dot(&net.suffix).to_owned()
+    } else {
+        dns_domain(&local.dns_name).unwrap_or_default().to_owned()
+    };
     let tailnet_id = [net.stable_id, net.name, net.suffix]
         .into_iter()
-        .find(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_owned())
+        .find(|s| !s.is_empty())
         .ok_or(TsError::ParseError)?;
-    let mut peers: Vec<_> = st
-        .peer
-        .unwrap_or_default()
+    let mut self_ids = HashSet::new();
+    for raw in [&local.id, &local.public_key] {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            self_ids.insert(trimmed.to_owned());
+        }
+    }
+    let self_ips = all_node_ips(local);
+    let raw_peers = st.peer.unwrap_or_default();
+    // Pre-count all peer IDs and Tailscale IPs across every raw peer (including
+    // filtered sharee/expired entries) so no IP or identity collision can survive.
+    let mut ip_counts: HashMap<String, usize> = HashMap::new();
+    let mut id_counts: HashMap<String, usize> = HashMap::new();
+    for (key, n) in &raw_peers {
+        for addr in all_node_ips(n) {
+            *ip_counts.entry(addr).or_default() += 1;
+        }
+        if let Some(id) = [&n.id, &n.public_key, key]
+            .into_iter()
+            .find(|s| !s.trim().is_empty())
+        {
+            *id_counts.entry(id.clone()).or_default() += 1;
+        }
+    }
+    let mut peers: Vec<_> = raw_peers
         .into_iter()
         .filter_map(|(key, n)| {
             if matches!(
                 n.os.trim().to_ascii_lowercase().as_str(),
                 "ios" | "android" | "tvos"
-            ) {
+            ) || n.sharee_node
+                || is_key_expired(&n, now_unix)
+            {
+                return None;
+            }
+            if let Some(raw_net) = n
+                .tailnet_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let peer_net = strip_single_dot(raw_net);
+                if peer_net.is_empty()
+                    || expected_name.is_empty()
+                    || !peer_net.eq_ignore_ascii_case(&expected_name)
+                {
+                    return None;
+                }
+            }
+            if !n.dns_name.trim().is_empty()
+                && !expected_suffix.is_empty()
+                && !same_tailnet_domain(&n.dns_name, &expected_suffix)
+            {
+                return None;
+            }
+            let peer_ips = all_node_ips(&n);
+            if peer_ips.is_empty() || !peer_ips.is_disjoint(&self_ips) {
+                return None;
+            }
+            if peer_ips
+                .iter()
+                .any(|addr| ip_counts.get(addr).copied().unwrap_or(0) != 1)
+            {
                 return None;
             }
             let ip = ipv4(&n);
@@ -254,10 +693,23 @@ fn parse_status(bytes: &[u8]) -> Result<Tailnet, TsError> {
             if ip.is_none() && v6.is_none() {
                 return None;
             }
+            if [&n.id, &n.public_key, &key]
+                .into_iter()
+                .any(|raw| !raw.trim().is_empty() && self_ids.contains(raw.trim()))
+            {
+                return None;
+            }
             let name = display_name(&n);
             let id = [n.id, n.public_key, key]
                 .into_iter()
                 .find(|s| !s.trim().is_empty())?;
+            if id.trim() != id
+                || id.chars().any(char::is_control)
+                || self_ids.contains(&id)
+                || id_counts.get(&id).copied() != Some(1)
+            {
+                return None;
+            }
             Some(Peer {
                 id,
                 name,
@@ -304,7 +756,11 @@ fn read_output(output: impl Read) -> Result<Vec<u8>, TsError> {
     Ok(buf)
 }
 
-fn run_status_json(bin: &Path, flight: &Arc<Flight>) -> Result<Vec<u8>, TsError> {
+fn run_status_json(
+    bin: &Path,
+    _handle_lock: &OwnedHandle,
+    flight: &Arc<Flight>,
+) -> Result<Vec<u8>, TsError> {
     let deadline = flight.deadline;
     if Instant::now() >= deadline {
         return Err(TsError::Timeout);
@@ -439,7 +895,7 @@ pub fn status() -> StatusResult {
         let started = std::thread::Builder::new().spawn(move || {
             let result = std::panic::catch_unwind(|| {
                 exe()
-                    .and_then(|bin| run_status_json(&bin, &job))
+                    .and_then(|(bin, lock)| run_status_json(&bin, &lock, &job))
                     .and_then(|bytes| parse_status(&bytes))
             })
             .unwrap_or(Err(TsError::ParseError));
@@ -465,6 +921,7 @@ mod tests {
             r".\Tailscale",
             r"\\server\share",
             r"C:\Program Files\..\temp",
+            r"C:\Program Files\.\Tailscale",
         ] {
             let path = Path::new(dir);
             assert!(
@@ -577,5 +1034,229 @@ mod tests {
     fn output_limit_is_inclusive() {
         assert!(read_output(io::repeat(0).take(MAX_STDOUT_BYTES)).is_ok());
         assert_eq!(read_output(io::repeat(0)).unwrap_err(), TsError::ParseError);
+    }
+
+    #[test]
+    fn rfc3339_key_expiry_handles_zero_time_offsets_and_invalid_dates() {
+        assert_eq!(parse_rfc3339_key_expiry("0001-01-01T00:00:00Z"), Ok(None));
+        assert_eq!(
+            parse_rfc3339_key_expiry("0001-01-01T00:00:00.000Z"),
+            Ok(None)
+        );
+        assert_eq!(
+            parse_rfc3339_key_expiry("0001-01-01T00:00:00+00:00"),
+            Ok(None)
+        );
+        // Non-zero fractional seconds or negative zero offset must not bypass expiry checks.
+        assert!(matches!(
+            parse_rfc3339_key_expiry("0001-01-01T00:00:00.500Z"),
+            Ok(Some(_))
+        ));
+        assert!(matches!(
+            parse_rfc3339_key_expiry("0001-01-01T00:00:00-00:00"),
+            Ok(Some(_))
+        ));
+        assert_eq!(
+            parse_rfc3339_key_expiry("1970-01-01T00:00:00Z"),
+            Ok(Some(0))
+        );
+        assert_eq!(
+            parse_rfc3339_key_expiry("1970-01-01T09:00:00+09:00"),
+            Ok(Some(0))
+        );
+        assert_eq!(
+            parse_rfc3339_key_expiry("2024-02-29T12:34:56.789Z"),
+            Ok(Some(1_709_210_096))
+        );
+        for bad in [
+            "",
+            "bad",
+            "2025-02-29T00:00:00Z",
+            "2026-13-01T00:00:00Z",
+            "2026-01-01T24:00:00Z",
+            "2026-01-01T00:00:00.Z",
+            "2026-01-01T00:00:00",
+            "2026-01-01T00:00:00+25:00",
+        ] {
+            assert!(parse_rfc3339_key_expiry(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn rejects_sharee_expired_foreign_and_colliding_peers_but_allows_disabled_expiry() {
+        let now = 1_800_000_000;
+        let json = serde_json::json!({
+            "BackendState": "Running",
+            "CurrentTailnet": {"Name": "demo", "MagicDNSSuffix": "demo.ts.net"},
+            "Self": {
+                "ID": "self-id",
+                "PublicKey": "nodekey:self",
+                "DNSName": "host.demo.ts.net.",
+                "TailscaleIPs": ["100.64.1.2", "100.64.1.3"],
+                "KeyExpiry": "2030-01-01T00:00:00Z"
+            },
+            "Peer": {
+                "ok-future": {
+                    "ID": "peer-ok",
+                    "DNSName": "pc.demo.ts.net.",
+                    "Online": true,
+                    "TailscaleIPs": ["100.64.1.10"],
+                    "KeyExpiry": "2030-01-01T00:00:00Z"
+                },
+                "ok-nas-no-expiry": {
+                    "ID": "peer-nas",
+                    "DNSName": "nas.demo.ts.net.",
+                    "Online": true,
+                    "TailscaleIPs": ["100.64.1.11"],
+                    "KeyExpiry": "0001-01-01T00:00:00Z"
+                },
+                "bad-sharee": {
+                    "ID": "peer-sharee",
+                    "DNSName": "guest.demo.ts.net.",
+                    "Online": true,
+                    "ShareeNode": true,
+                    "TailscaleIPs": ["100.64.1.12", "100.64.1.99"]
+                },
+                "bad-collides-with-sharee-ip": {
+                    "ID": "peer-ip-hit",
+                    "DNSName": "hit.demo.ts.net.",
+                    "Online": true,
+                    "TailscaleIPs": ["100.64.1.99"]
+                },
+                "bad-expired-flag": {
+                    "ID": "peer-expired",
+                    "DNSName": "old.demo.ts.net.",
+                    "Online": true,
+                    "Expired": true,
+                    "TailscaleIPs": ["100.64.1.13"]
+                },
+                "bad-expired-time": {
+                    "ID": "peer-past",
+                    "DNSName": "past.demo.ts.net.",
+                    "Online": true,
+                    "KeyExpiry": "2020-01-01T00:00:00Z",
+                    "TailscaleIPs": ["100.64.1.14"]
+                },
+                "bad-corrupt-time": {
+                    "ID": "peer-corrupt",
+                    "DNSName": "corrupt.demo.ts.net.",
+                    "Online": true,
+                    "KeyExpiry": "not-a-date",
+                    "TailscaleIPs": ["100.64.1.15"]
+                },
+                "bad-domain": {
+                    "ID": "peer-domain",
+                    "DNSName": "other.foreign.ts.net.",
+                    "Online": true,
+                    "TailscaleIPs": ["100.64.1.16"]
+                },
+                "bad-double-dot": {
+                    "ID": "peer-dots",
+                    "DNSName": "dots.demo.ts.net..",
+                    "Online": true,
+                    "TailscaleIPs": ["100.64.1.25"]
+                },
+                "bad-tailnet-name": {
+                    "ID": "peer-net",
+                    "DNSName": "x.demo.ts.net.",
+                    "TailnetName": "other-tailnet",
+                    "Online": true,
+                    "TailscaleIPs": ["100.64.1.17"]
+                },
+                "bad-self-ip": {
+                    "ID": "peer-self-ip",
+                    "DNSName": "spoof.demo.ts.net.",
+                    "Online": true,
+                    "TailscaleIPs": ["100.64.1.2"]
+                },
+                "bad-self-secondary-ip": {
+                    "ID": "peer-self-ip2",
+                    "DNSName": "spoof-sec.demo.ts.net.",
+                    "Online": true,
+                    "TailscaleIPs": ["100.64.1.21", "100.64.1.3"]
+                },
+                "bad-self-id": {
+                    "ID": "self-id",
+                    "DNSName": "spoof2.demo.ts.net.",
+                    "Online": true,
+                    "TailscaleIPs": ["100.64.1.18"]
+                },
+                "bad-self-pubkey": {
+                    "ID": "peer-pubkey-spoof",
+                    "PublicKey": "nodekey:self",
+                    "DNSName": "spoof3.demo.ts.net.",
+                    "Online": true,
+                    "TailscaleIPs": ["100.64.1.22"]
+                },
+                "dup-a": {
+                    "ID": "dup-id",
+                    "DNSName": "a.demo.ts.net.",
+                    "Online": true,
+                    "TailscaleIPs": ["100.64.1.19"]
+                },
+                "dup-b": {
+                    "ID": "dup-id",
+                    "DNSName": "b.demo.ts.net.",
+                    "Online": true,
+                    "TailscaleIPs": ["100.64.1.20"]
+                },
+                "dup-v6-a": {
+                    "ID": "v6-a",
+                    "DNSName": "v6a.demo.ts.net.",
+                    "Online": true,
+                    "TailscaleIPs": ["fd7a:115c:a1e0::77"]
+                },
+                "dup-v6-b": {
+                    "ID": "v6-b",
+                    "DNSName": "v6b.demo.ts.net.",
+                    "Online": true,
+                    "TailscaleIPs": ["fd7a:115c:a1e0::77"]
+                }
+            }
+        });
+        let parsed = parse_status_at(json.to_string().as_bytes(), now).unwrap();
+        let ids: Vec<_> = parsed.peers.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["peer-nas", "peer-ok"]);
+
+        // Empty CurrentTailnet.Name must still fail-closed on a peer with TailnetName set.
+        let empty_name = serde_json::json!({
+            "BackendState": "Running",
+            "CurrentTailnet": {"StableID": "T123", "Name": "", "MagicDNSSuffix": "demo.ts.net"},
+            "Self": {"ID": "self-id", "TailscaleIPs": ["100.64.1.2"]},
+            "Peer": {
+                "foreign": {
+                    "ID": "peer-foreign",
+                    "TailnetName": "evil-net",
+                    "DNSName": "x.demo.ts.net.",
+                    "Online": true,
+                    "TailscaleIPs": ["100.64.1.40"]
+                }
+            }
+        });
+        assert!(parse_status_at(empty_name.to_string().as_bytes(), now)
+            .unwrap()
+            .peers
+            .is_empty());
+
+        let mut expired_self = json.clone();
+        expired_self["Self"]["Expired"] = serde_json::json!(true);
+        assert_eq!(
+            parse_status_at(expired_self.to_string().as_bytes(), now).unwrap_err(),
+            TsError::NeedsLogin
+        );
+    }
+
+    #[test]
+    fn authenticode_rejects_non_tailscale_binaries() {
+        let cmd = validate::system_exe(r"System32\cmd.exe");
+        assert!(open_verified_binary(cmd.parent().unwrap(), &cmd)
+            .unwrap()
+            .is_none());
+        let ts = Path::new(r"C:\Program Files\Tailscale\tailscale.exe");
+        if ts.is_file() {
+            assert!(open_verified_binary(ts.parent().unwrap(), ts)
+                .unwrap()
+                .is_some());
+        }
     }
 }

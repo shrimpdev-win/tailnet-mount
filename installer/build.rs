@@ -33,6 +33,9 @@ fn main() {
     )
     .expect("write payload metadata");
 
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg=/DEPENDENTLOADFLAG:0x800");
+    }
     let version = env::var("CARGO_PKG_VERSION").unwrap();
     tauri_winres::WindowsResource::new()
         .set_icon(ICON)

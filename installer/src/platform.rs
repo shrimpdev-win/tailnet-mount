@@ -12,23 +12,40 @@ use std::{
 use windows::{
     core::{Interface, HSTRING},
     Win32::{
+        Foundation::{HWND, POINT, RECT},
+        Graphics::{
+            Dwm::{
+                DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE,
+                DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+            },
+            Gdi::{
+                GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO,
+                MONITOR_DEFAULTTONEAREST,
+            },
+        },
         System::Com::{
             CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
             COINIT_APARTMENTTHREADED, STGM_READ,
         },
-        UI::Shell::{IShellLinkW, ShellLink},
+        UI::{
+            HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
+            Shell::{IShellLinkW, ShellLink},
+            WindowsAndMessaging::{
+                GetClientRect, GetCursorPos, GetWindowRect, SetWindowPos, SWP_NOACTIVATE,
+                SWP_NOMOVE, SWP_NOZORDER,
+            },
+        },
     },
 };
 use windows_sys::{
     core::GUID,
     Win32::{
         Globalization::{CompareStringOrdinal, CSTR_EQUAL},
-        Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND},
         Storage::FileSystem::{GetDriveTypeW, GetLongPathNameW, FILE_ATTRIBUTE_REPARSE_POINT},
         System::{
             Com::CoTaskMemFree,
             LibraryLoader::{
-                SetDefaultDllDirectories, SetDllDirectoryW, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+                SetDefaultDllDirectories, SetDllDirectoryW, LOAD_LIBRARY_SEARCH_SYSTEM32,
             },
         },
         UI::{
@@ -41,7 +58,9 @@ use windows_sys::{
     },
 };
 use winreg::{
-    enums::{HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_WOW64_64KEY},
+    enums::{
+        HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
+    },
     RegKey,
 };
 
@@ -59,9 +78,10 @@ pub fn clear_webview_environment() {
 }
 
 pub fn harden_dll_search() -> io::Result<()> {
-    // An empty UTF-16 string excludes the working directory. NULL restores defaults.
+    // Restrict delayed/dynamic DLL loads to System32 and exclude the working directory
+    // so running setup from Downloads never loads untrusted DLLs from the app directory.
     unsafe {
-        if SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) == 0
+        if SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) == 0
             || SetDllDirectoryW([0u16].as_ptr()) == 0
         {
             return Err(io::Error::last_os_error());
@@ -70,13 +90,184 @@ pub fn harden_dll_search() -> io::Result<()> {
     Ok(())
 }
 
-pub fn round_window(hwnd: isize) {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TargetMonitor {
+    pub work_left: i32,
+    pub work_top: i32,
+    pub work_width: u32,
+    pub work_height: u32,
+    pub scale_factor: f64,
+}
+
+impl TargetMonitor {
+    pub fn physical_size(self, logical_w: f64, logical_h: f64) -> (u32, u32) {
+        (
+            (logical_w * self.scale_factor).round().max(1.0) as u32,
+            (logical_h * self.scale_factor).round().max(1.0) as u32,
+        )
+    }
+
+    pub fn centered_position(self, outer_w: u32, outer_h: u32) -> (i32, i32) {
+        (
+            self.work_left + self.work_width.saturating_sub(outer_w) as i32 / 2,
+            self.work_top + self.work_height.saturating_sub(outer_h) as i32 / 2,
+        )
+    }
+}
+
+/// Returns the monitor containing the cursor with its exact DPI scale and work area.
+/// Passing explicit PhysicalSize + PhysicalPosition to WindowBuilder avoids tao's
+/// CW_USEDEFAULT + primary-monitor DPI mismatch on mixed-DPI displays.
+pub fn cursor_monitor() -> Option<TargetMonitor> {
     unsafe {
-        DwmSetWindowAttribute(
-            hwnd as _,
-            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
-            (&DWMWCP_ROUND as *const i32).cast(),
-            size_of::<i32>() as u32,
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_err() {
+            return None;
+        }
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        if hmon.is_invalid() {
+            return None;
+        }
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, &mut info).as_bool() {
+            return None;
+        }
+        let mut dpi_x = 96u32;
+        let mut dpi_y = 96u32;
+        let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+        let scale = if dpi_x >= 96 {
+            f64::from(dpi_x) / 96.0
+        } else {
+            1.0
+        };
+        let r = info.rcWork;
+        Some(TargetMonitor {
+            work_left: r.left,
+            work_top: r.top,
+            work_width: (r.right - r.left).max(1) as u32,
+            work_height: (r.bottom - r.top).max(1) as u32,
+            scale_factor: scale,
+        })
+    }
+}
+
+pub fn client_size(raw: isize) -> Option<(i32, i32)> {
+    let hwnd = HWND(raw as _);
+    let mut rc = RECT::default();
+    unsafe { GetClientRect(hwnd, &mut rc).ok()? };
+    let w = rc.right - rc.left;
+    let h = rc.bottom - rc.top;
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+/// Computes the exact physical client size needed so WebView2's CSS viewport matches
+/// `(target_css_w, target_css_h)` using the actual measured ratio.
+pub fn fit_physical_size(
+    cur_phys_w: i32,
+    cur_phys_h: i32,
+    cur_css_w: f64,
+    cur_css_h: f64,
+    target_css_w: f64,
+    target_css_h: f64,
+) -> Option<(i32, i32)> {
+    if cur_phys_w <= 0
+        || cur_phys_h <= 0
+        || !cur_css_w.is_finite()
+        || !cur_css_h.is_finite()
+        || cur_css_w < 100.0
+        || cur_css_h < 100.0
+    {
+        return None;
+    }
+    if (cur_css_w - target_css_w).abs() <= 2.0 && (cur_css_h - target_css_h).abs() <= 2.0 {
+        return None;
+    }
+    let want_w = ((cur_phys_w as f64) * (target_css_w / cur_css_w))
+        .round()
+        .clamp(240.0, 1400.0) as i32;
+    let want_h = ((cur_phys_h as f64) * (target_css_h / cur_css_h))
+        .round()
+        .clamp(260.0, 1600.0) as i32;
+    if (want_w - cur_phys_w).abs() <= 2 && (want_h - cur_phys_h).abs() <= 2 {
+        return None;
+    }
+    Some((want_w, want_h))
+}
+
+/// Synchronously resizes the window so its client area matches `(want_client_w, want_client_h)`
+/// physical pixels and optionally re-centers it on its current monitor.
+pub fn resize_and_center_client(
+    raw: isize,
+    want_client_w: i32,
+    want_client_h: i32,
+    recenter: bool,
+) {
+    let hwnd = HWND(raw as _);
+    unsafe {
+        let mut wr = RECT::default();
+        let mut cr = RECT::default();
+        if GetWindowRect(hwnd, &mut wr).is_err() || GetClientRect(hwnd, &mut cr).is_err() {
+            return;
+        }
+        let frame_w = (wr.right - wr.left) - (cr.right - cr.left);
+        let frame_h = (wr.bottom - wr.top) - (cr.bottom - cr.top);
+        let outer_w = (want_client_w + frame_w).max(1);
+        let outer_h = (want_client_h + frame_h).max(1);
+
+        let (x, y, flags) = if recenter {
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !hmon.is_invalid() && GetMonitorInfoW(hmon, &mut info).as_bool() {
+                let work = info.rcWork;
+                let ww = (work.right - work.left).max(1);
+                let wh = (work.bottom - work.top).max(1);
+                (
+                    work.left + (ww - outer_w) / 2,
+                    work.top + (wh - outer_h) / 2,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            } else {
+                (0, 0, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)
+            }
+        } else {
+            (0, 0, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)
+        };
+        let _ = SetWindowPos(hwnd, None, x, y, outer_w, outer_h, flags);
+    }
+}
+
+pub fn system_dark_mode() -> bool {
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(
+            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            KEY_QUERY_VALUE,
+        )
+        .ok()
+        .and_then(|k| k.get_value::<u32, _>("AppsUseLightTheme").ok())
+        .is_some_and(|light| light == 0)
+}
+
+pub fn style_window(raw: isize, dark: bool) {
+    let hwnd = HWND(raw as _);
+    let dark_val: u32 = u32::from(dark);
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            std::ptr::from_ref(&DWMWCP_ROUND).cast(),
+            size_of_val(&DWMWCP_ROUND) as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            std::ptr::from_ref(&dark_val).cast(),
+            size_of_val(&dark_val) as u32,
         );
     }
 }
@@ -215,13 +406,52 @@ pub fn installed_exe() -> Option<PathBuf> {
     (local_path(&path) && path.is_file()).then_some(path)
 }
 
+fn tailscale_dirs() -> Vec<PathBuf> {
+    // Check machine-wide installation locations only; never consult process PATH.
+    let machine = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let mut dirs = Vec::new();
+    for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
+        if let Ok(key) = machine.open_subkey_with_flags(
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion",
+            KEY_QUERY_VALUE | view,
+        ) {
+            for name in [
+                "ProgramFilesDir",
+                "ProgramFilesDir (x86)",
+                "ProgramW6432Dir",
+            ] {
+                if let Ok(root) = key.get_value::<OsString, _>(name) {
+                    dirs.push(PathBuf::from(root).join("Tailscale"));
+                }
+            }
+        }
+    }
+    if let Some(pf) = known_folder(&FOLDERID_ProgramFiles) {
+        dirs.push(pf.join("Tailscale"));
+    }
+    dirs.push(PathBuf::from(r"C:\Program Files\Tailscale"));
+    for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
+        if let Ok(key) =
+            machine.open_subkey_with_flags(r"SOFTWARE\Tailscale IPN", KEY_QUERY_VALUE | view)
+        {
+            for name in ["InstallDir", "InstallLocation"] {
+                if let Ok(dir) = key.get_value::<OsString, _>(name) {
+                    dirs.push(PathBuf::from(dir));
+                }
+            }
+        }
+    }
+    dirs
+}
+
 pub fn tailscale_installed() -> bool {
-    let path = env::var_os("PATH").unwrap_or_default();
-    known_folder(&FOLDERID_ProgramFiles)
-        .into_iter()
-        .map(|p| p.join("Tailscale"))
-        .chain(env::split_paths(&path))
-        .any(|dir| dir.is_absolute() && dir.join("tailscale.exe").is_file())
+    tailscale_dirs().into_iter().any(|dir| {
+        let bin = dir.join("tailscale.exe");
+        local_path(&bin)
+            && fs::symlink_metadata(&bin).is_ok_and(|m| {
+                m.is_file() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            })
+    })
 }
 
 fn startup_command(exe: &Path) -> io::Result<String> {
@@ -439,5 +669,31 @@ mod tests {
         ] {
             assert_eq!(link(bad), None);
         }
+    }
+
+    #[test]
+    fn tailscale_detection_ignores_process_path() {
+        let dirs = tailscale_dirs();
+        assert!(dirs.contains(&PathBuf::from(r"C:\Program Files\Tailscale")));
+        assert!(!dirs.contains(&env::temp_dir().join("tm-untrusted-path")));
+    }
+
+    #[test]
+    fn fit_physical_size_corrects_oversized_dpi_and_skips_exact_match() {
+        // Oversized 1.5x window where WebView2 rendered at 1.0x CSS scale (630x678 instead of 420x452)
+        assert_eq!(
+            fit_physical_size(630, 678, 630.0, 678.0, 420.0, 452.0),
+            Some((420, 452))
+        );
+        // Already within 2px tolerance -> no resize needed
+        assert_eq!(
+            fit_physical_size(630, 678, 421.0, 451.0, 420.0, 452.0),
+            None
+        );
+        // Invalid or non-finite input -> safely ignored
+        assert_eq!(
+            fit_physical_size(630, 678, f64::NAN, 452.0, 420.0, 452.0),
+            None
+        );
     }
 }

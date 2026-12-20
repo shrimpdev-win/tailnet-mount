@@ -1,7 +1,7 @@
 //! 사용자별 설정을 검증하고 같은 디렉터리에서 교체한다.
 use crate::i18n::{tr, Msg};
 use crate::validate;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
@@ -21,6 +21,48 @@ use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::UI::Shell::{
     FOLDERID_LocalAppData, FOLDERID_RoamingAppData, SHGetKnownFolderPath,
 };
+
+pub const MAX_UI_PREF_PEERS: usize = 256;
+pub const MAX_PEER_ALIAS_LEN: usize = 40;
+const MAX_RAW_UI_PREF_CHARS: usize = 1024;
+
+fn is_unsafe_display_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
+pub fn sanitize_peer_id(raw: &str) -> Option<String> {
+    let clean: String = raw
+        .chars()
+        .take(MAX_RAW_UI_PREF_CHARS)
+        .filter(|c| !is_unsafe_display_char(*c))
+        .take(128)
+        .collect();
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.into())
+    }
+}
+
+pub fn sanitize_peer_alias(raw: &str) -> Option<String> {
+    let clean: String = raw
+        .chars()
+        .take(MAX_RAW_UI_PREF_CHARS)
+        .filter(|c| !is_unsafe_display_char(*c))
+        .collect();
+    let trimmed: String = clean.trim().chars().take(MAX_PEER_ALIAS_LEN).collect();
+    let final_trimmed = trimmed.trim();
+    if final_trimmed.is_empty() {
+        None
+    } else {
+        Some(final_trimmed.into())
+    }
+}
 
 fn default_managed() -> bool {
     true
@@ -98,8 +140,14 @@ pub struct Config {
     pub credentials: Vec<CredMetaCfg>,
     #[serde(rename = "firewallCleanupPending", default)]
     pub firewall_cleanup_pending: bool,
+    #[serde(rename = "securityPolicyInitialized", default)]
+    pub security_policy_initialized: bool,
     #[serde(rename = "pendingShare", default)]
     pub pending_share: Option<PendingShareCfg>,
+    #[serde(rename = "peerAliases", default)]
+    pub peer_aliases: BTreeMap<String, String>,
+    #[serde(rename = "hiddenPeers", default)]
+    pub hidden_peers: Vec<String>,
 }
 
 pub struct LoadReport {
@@ -159,6 +207,33 @@ impl Config {
             .pending_share
             .take()
             .filter(|p| validate::is_valid_share_name(&p.name) && !p.path.trim().is_empty());
+
+        let mut clean_aliases = BTreeMap::new();
+        for (raw_id, raw_alias) in std::mem::take(&mut self.peer_aliases) {
+            if clean_aliases.len() >= MAX_UI_PREF_PEERS {
+                break;
+            }
+            if let (Some(id), Some(alias)) =
+                (sanitize_peer_id(&raw_id), sanitize_peer_alias(&raw_alias))
+            {
+                clean_aliases.insert(id, alias);
+            }
+        }
+        self.peer_aliases = clean_aliases;
+
+        let mut seen_hidden = HashSet::new();
+        let mut clean_hidden = Vec::new();
+        for raw_id in std::mem::take(&mut self.hidden_peers) {
+            if clean_hidden.len() >= MAX_UI_PREF_PEERS {
+                break;
+            }
+            if let Some(id) = sanitize_peer_id(&raw_id) {
+                if seen_hidden.insert(id.clone()) {
+                    clean_hidden.push(id);
+                }
+            }
+        }
+        self.hidden_peers = clean_hidden;
     }
 }
 

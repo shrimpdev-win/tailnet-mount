@@ -95,7 +95,7 @@ function protocol(socket, failures) {
 async function test(cdp, failures) {
   let minimumContrast = 21;
   for (const domain of ["Page","Runtime","Network","Log"]) await cdp(domain + ".enable");
-  await cdp("Emulation.setDeviceMetricsOverride", {width:420,height:510,deviceScaleFactor:1,mobile:false});
+  await cdp("Emulation.setDeviceMetricsOverride", {width:420,height:452,deviceScaleFactor:1,mobile:false});
   const inject = info => {
     window.calls = [];
     window.ipc = {postMessage(raw) {
@@ -164,13 +164,13 @@ async function test(cdp, failures) {
           min=Math.min(min,ratio);
         }
         const root=document.documentElement;
-        if(root.scrollWidth>420 || root.scrollHeight>510 || innerWidth!==420 || innerHeight!==510)
+        if(root.scrollWidth>420 || root.scrollHeight>452 || innerWidth!==420 || innerHeight!==452)
           bad.push("overflow "+root.scrollWidth+"x"+root.scrollHeight);
         const controls = [];
         for(const el of document.querySelectorAll("button,main,section,h1,p,img,progress,footer,header,#location,pre")) {
           if(!el.getClientRects().length) continue;
           const r=el.getBoundingClientRect();
-          if(!r.width || !r.height || r.top<0 || r.left<0 || r.bottom>510 || r.right>420)
+          if(!r.width || !r.height || r.top<0 || r.left<0 || r.bottom>452 || r.right>420)
             bad.push("bounds "+el.tagName+"#"+el.id);
           if(el.tagName==="IMG" && !el.naturalWidth) bad.push("icon");
           if(el.tagName!=="PRE" && (el.scrollWidth>el.clientWidth || el.scrollHeight>el.clientHeight))

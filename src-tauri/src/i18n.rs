@@ -982,6 +982,66 @@ messages! {
         "既定のブラウザーを開けませんでした。",
         "无法打开默认浏览器。",
     ],
+    SecurityStoreBlocked => [
+        "Security policy verification failed. Connections and sharing changes are paused to keep access locked.",
+        "보안 정책 검증에 실패해 접근을 보호하도록 연결과 공유 변경을 중단했습니다.",
+        "セキュリティポリシーの検証に失敗したため、保護のため接続と共有の変更を停止しました。",
+        "安全策略验证失败。为保护访问安全，已暂停连接和共享更改。",
+    ],
+    SecurityStoreSave => [
+        "Could not save the encrypted security policy.",
+        "암호화된 보안 정책을 저장하지 못했습니다.",
+        "暗号化されたセキュリティポリシーを保存できませんでした。",
+        "无法保存加密的安全策略。",
+    ],
+    PeerBlocked => [
+        "This PC is blocked by your security policy. Unblock it before connecting.",
+        "보안 정책에 의해 차단된 PC입니다. 연결하려면 먼저 차단을 해제하세요.",
+        "セキュリティポリシーによりブロックされた PC です。接続する前にブロックを解除してください。",
+        "此电脑已被安全策略拦截。连接前请先解除拦截。",
+    ],
+    FirewallSynced => [
+        "The SMB firewall access policy has been updated.",
+        "SMB 방화벽 접근 정책을 적용했습니다.",
+        "SMB ファイアウォールのアクセス制御を更新しました。",
+        "已更新 SMB 防火墙访问策略。",
+    ],
+    NoSharesToSync => [
+        "There are no managed shared folders requiring firewall synchronization.",
+        "방화벽 정책을 적용할 관리 공유 폴더가 없습니다.",
+        "ファイアウォール設定を同期する管理共有フォルダーはありません。",
+        "没有需要同步防火墙策略的受管理共享文件夹。",
+    ],
+    EmergencyLockTray => [
+        "Emergency Lock (Stop All Shares)",
+        "긴급 잠금 (모든 공유 중지)",
+        "緊急ロック（すべての共有を停止）",
+        "紧急锁定（停止所有共享）",
+    ],
+    EmergencyLocked => [
+        "Emergency lock finished. Managed shares, active sessions, and SMB firewall rules were stopped.",
+        "긴급 잠금을 완료했습니다. 관리 공유, 활성 세션, SMB 방화벽 규칙을 모두 중단했습니다.",
+        "緊急ロックを完了しました。管理共有、接続中セッション、SMB ファイアウォール規則をすべて停止しました。",
+        "已完成紧急锁定。已停止受管理共享、活动会话和 SMB 防火墙规则。",
+    ],
+    EmergencyLockPartial => [
+        "Managed shares were stopped, but the SMB firewall rule may still be active. Retry cleanup.",
+        "관리 공유는 중지했지만 SMB 방화벽 규칙이 남아 있을 수 있습니다. 방화벽 정리를 다시 시도하세요.",
+        "管理共有は停止しましたが、SMB ファイアウォール規則が残っている可能性があります。再試行してください。",
+        "已停止受管理共享，但 SMB 防火墙规则可能仍处于活动状态，请重试清理。",
+    ],
+    EmergencyLockSharesPartial => [
+        "Some managed shares could not be stopped during emergency lock. Check Share Folders and retry.",
+        "긴급 잠금 중 일부 관리 공유를 중지하지 못했습니다. 공유 목록을 확인하고 다시 시도하세요.",
+        "緊急ロック中に一部の管理共有を停止できませんでした。共有一覧を確認して再試行してください。",
+        "紧急锁定期间未能停止部分受管理共享。请检查共享列表后重试。",
+    ],
+    PolicyLimit => [
+        "The access control policy limit (64 devices) has been reached.",
+        "접근 제어 정책 한도(최대 64대)에 도달했습니다.",
+        "アクセス制御ポリシーの上限（最大 64 台）に達しました。",
+        "已达到访问控制策略上限（最多 64 台设备）。",
+    ],
 }
 
 #[cfg(test)]

@@ -1,10 +1,11 @@
 //! 관측과 연결 조정을 분리하고, 같은 피어에 대한 변경은 순서대로 적용한다.
 use crate::config::{self, Config, MountCfg, ShareCfg};
 use crate::i18n::{self, tr, Msg};
+use crate::security::{self, PeerPolicyEntry, SecurityLoadReport, SecurityPolicy};
 use crate::smb::{self, MappingState, UnmountResult};
 use crate::{sharing, tailscale, validate};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::ErrorKind;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, Weak};
@@ -83,6 +84,8 @@ pub struct PeerView {
     pub cred_check_failed: bool,
     pub saved_user: Option<String>,
     pub session_verified: bool,
+    pub blocked: bool,
+    pub inbound_allowed: bool,
     pub mounts: Vec<MountView>,
 }
 
@@ -117,9 +120,27 @@ pub struct Snapshot {
     pub persistence_warning: Option<Notice>,
     pub local_shares_error: Option<Notice>,
     pub firewall_cleanup_pending: bool,
+    pub security_store_blocked: bool,
+    pub inbound_restrict: bool,
+    pub firewall_policy_stale: bool,
+    pub host_smb1_enabled: bool,
+    pub host_insecure_guest: bool,
+    pub blocked_peers: Vec<PeerPolicyEntry>,
+    pub inbound_allowed_peers: Vec<PeerPolicyEntry>,
+    pub peer_aliases: BTreeMap<String, String>,
+    pub hidden_peers: Vec<String>,
     pub last_observed_at: u64,
     pub peers: Vec<PeerView>,
     pub my_shares: Vec<LocalShareView>,
+}
+
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerBlockOutcome {
+    pub unmounted_count: usize,
+    pub open_files_skipped: Vec<String>,
+    pub warnings: Vec<String>,
+    pub firewall_sync_needed: bool,
 }
 
 #[derive(Serialize, Default)]
@@ -149,6 +170,7 @@ impl PeerMeta {
 #[derive(Default)]
 struct Network {
     at: Option<Instant>,
+    tailnet_id: String,
     peers: HashMap<String, PeerMeta>,
     self_ip: Option<String>,
     sessions: HashSet<String>,
@@ -275,6 +297,9 @@ impl Retry {
 
 pub struct Engine {
     cfg: Mutex<Config>,
+    security: Mutex<SecurityPolicy>,
+    security_store_blocked: bool,
+    security_has_file: Mutex<bool>,
     save_blocked: bool,
     write_gate: Mutex<()>,
     snap: Mutex<Snapshot>,
@@ -344,7 +369,20 @@ fn needs_credential_lookup(p: &PeerView, cfg: &Config, full: bool) -> bool {
     }
 }
 
-fn apply_credential(p: &mut PeerView, tailnet: &str, cfg: &Config, info: smb::CredInfo) {
+fn apply_credential_records(
+    p: &mut PeerView,
+    tailnet: &str,
+    records: &[config::CredMetaCfg],
+    store_blocked: bool,
+    info: smb::CredInfo,
+) {
+    if store_blocked {
+        p.cred_check_failed = true;
+        p.has_cred = info.exists;
+        p.cred_foreign = false;
+        p.saved_user = None;
+        return;
+    }
     p.cred_check_failed = info.error.is_some();
     p.has_cred = info.exists;
     let owned = p.in_tailnet
@@ -352,7 +390,7 @@ fn apply_credential(p: &mut PeerView, tailnet: &str, cfg: &Config, info: smb::Cr
         && !tailnet.is_empty()
         && info.username.as_deref().is_some_and(|user| {
             !user.trim().is_empty()
-                && cfg.credentials.iter().any(|meta| {
+                && records.iter().any(|meta| {
                     meta.ip == p.ip
                         && meta.peer_id == p.id
                         && meta.tailnet_id == tailnet
@@ -365,6 +403,11 @@ fn apply_credential(p: &mut PeerView, tailnet: &str, cfg: &Config, info: smb::Cr
     } else {
         info.username
     };
+}
+
+#[cfg(test)]
+fn apply_credential(p: &mut PeerView, tailnet: &str, cfg: &Config, info: smb::CredInfo) {
+    apply_credential_records(p, tailnet, &cfg.credentials, false, info);
 }
 
 fn recovered_share(
@@ -489,6 +532,9 @@ fn observe_local(
 
 fn invalidate_peers(next: &mut Snapshot) {
     next.self_ip = None;
+    next.tailnet_id.clear();
+    next.blocked_peers.clear();
+    next.inbound_allowed_peers.clear();
     for p in &mut next.peers {
         p.in_tailnet = false;
         p.online = false;
@@ -512,13 +558,13 @@ fn now_ms() -> u64 {
 
 impl Engine {
     pub fn new() -> Self {
-        Self::from_report(config::load_with_report())
+        Self::from_reports(config::load_with_report(), security::load_with_report())
     }
 
     pub fn new_readonly() -> Self {
         let mut report = config::load_readonly_with_report();
         report.save_blocked = true;
-        Self::from_report(report)
+        Self::from_reports(report, security::load_with_report())
     }
 
     pub fn ensure_writable(&self) -> Result<(), String> {
@@ -528,8 +574,55 @@ impl Engine {
         Ok(())
     }
 
+    pub fn ensure_security_ready(&self) -> Result<(), String> {
+        if self.security_store_blocked {
+            return Err(tr(Msg::SecurityStoreBlocked).into());
+        }
+        Ok(())
+    }
+
+    pub fn is_peer_blocked_ip(&self, ip: &str) -> bool {
+        if self.security_store_blocked {
+            return true;
+        }
+        let Some(meta) = self.meta(ip) else {
+            return false;
+        };
+        lock_safe(&self.security).is_blocked(&meta.tailnet_id, &meta.id)
+    }
+
+    pub fn ensure_peer_allowed(&self, ip: &str) -> Result<(), String> {
+        self.ensure_security_ready()?;
+        if self.is_peer_blocked_ip(ip) {
+            return Err(tr(Msg::PeerBlocked).into());
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     fn from_report(report: config::LoadReport) -> Self {
+        Self::from_reports(
+            report,
+            SecurityLoadReport {
+                policy: SecurityPolicy::default(),
+                blocked: false,
+                warning: None,
+                exists_on_disk: false,
+            },
+        )
+    }
+
+    fn from_reports(report: config::LoadReport, sec: SecurityLoadReport) -> Self {
         let start = autostart_status_str();
+        let posture = security::inspect_host_smb_security();
+        // security.dat 초기화 후 파일이 삭제되면 Fail-Open 리셋 대신 Fail-Closed로 차단한다.
+        let deleted_policy = report.config.security_policy_initialized && !sec.exists_on_disk;
+        let sec_blocked = sec.blocked || deleted_policy;
+        let warning = if deleted_policy {
+            Some(Msg::SecurityStoreBlocked)
+        } else {
+            sec.warning.or(report.warning)
+        };
         let init = Snapshot {
             app_version: env!("CARGO_PKG_VERSION").into(),
             revision: 0,
@@ -538,12 +631,22 @@ impl Engine {
             self_account: sharing::current_user().ok().map(|u| u.display_name),
             autostart: start == "registered",
             autostart_status: start,
-            persistence_warning: report.warning.map(Notice::Text),
+            persistence_warning: warning.map(Notice::Text),
             firewall_cleanup_pending: report.config.firewall_cleanup_pending,
+            security_store_blocked: sec_blocked,
+            inbound_restrict: sec.policy.inbound_restrict,
+            host_smb1_enabled: posture.smb1_enabled,
+            host_insecure_guest: posture.insecure_guest_auth,
+            peer_aliases: report.config.peer_aliases.clone(),
+            hidden_peers: report.config.hidden_peers.clone(),
             ..Default::default()
         };
         Self {
             cfg: Mutex::new(report.config),
+            security: Mutex::new(sec.policy),
+            security_store_blocked: sec_blocked,
+            security_has_file: Mutex::new(sec.exists_on_disk),
+            // config.json 쓰기 가능 여부와 security.dat 잠금은 분리해 해제·정리·긴급 잠금을 항상 허용한다.
             save_blocked: report.save_blocked,
             write_gate: Mutex::new(()),
             snap: Mutex::new(init),
@@ -572,6 +675,76 @@ impl Engine {
     pub fn set_pinned(&self, pinned: bool) -> Snapshot {
         self.update(|s| s.pinned = pinned)
     }
+
+    pub fn set_peer_alias(&self, peer_id: &str, alias: Option<&str>) -> Result<Snapshot, String> {
+        self.set_peer_alias_with(peer_id, alias, config::save)
+    }
+
+    fn set_peer_alias_with(
+        &self,
+        peer_id: &str,
+        alias: Option<&str>,
+        save: impl FnOnce(&Config) -> Result<(), Msg>,
+    ) -> Result<Snapshot, String> {
+        self.ensure_writable()?;
+        let Some(clean_id) = config::sanitize_peer_id(peer_id) else {
+            return Err(tr(Msg::InvalidRequest).into());
+        };
+        let clean_alias = alias.and_then(config::sanitize_peer_alias);
+        let _write = lock_safe(&self.write_gate);
+        let mut cfg = lock_safe(&self.cfg).clone();
+        match clean_alias {
+            Some(val) => {
+                if !cfg.peer_aliases.contains_key(&clean_id)
+                    && cfg.peer_aliases.len() >= config::MAX_UI_PREF_PEERS
+                {
+                    return Err(tr(Msg::PolicyLimit).into());
+                }
+                cfg.peer_aliases.insert(clean_id, val);
+            }
+            None => {
+                cfg.peer_aliases.remove(&clean_id);
+            }
+        }
+        cfg.sanitize();
+        let next_aliases = cfg.peer_aliases.clone();
+        self.commit_with(cfg, "ui-prefs", save)?;
+        Ok(self.update(|s| s.peer_aliases = next_aliases))
+    }
+
+    pub fn set_hidden_peers(&self, hidden_peers: Vec<String>) -> Result<Snapshot, String> {
+        self.set_hidden_peers_with(hidden_peers, config::save)
+    }
+
+    fn set_hidden_peers_with(
+        &self,
+        hidden_peers: Vec<String>,
+        save: impl FnOnce(&Config) -> Result<(), Msg>,
+    ) -> Result<Snapshot, String> {
+        self.ensure_writable()?;
+        if hidden_peers.len() > config::MAX_UI_PREF_PEERS * 2 {
+            return Err(tr(Msg::PolicyLimit).into());
+        }
+        let mut seen = HashSet::new();
+        let mut pre_clean = Vec::new();
+        for raw in hidden_peers {
+            if pre_clean.len() >= config::MAX_UI_PREF_PEERS {
+                break;
+            }
+            if let Some(id) = config::sanitize_peer_id(&raw) {
+                if seen.insert(id.clone()) {
+                    pre_clean.push(id);
+                }
+            }
+        }
+        let _write = lock_safe(&self.write_gate);
+        let mut cfg = lock_safe(&self.cfg).clone();
+        cfg.hidden_peers = pre_clean;
+        cfg.sanitize();
+        let next_hidden = cfg.hidden_peers.clone();
+        self.commit_with(cfg, "ui-prefs", save)?;
+        Ok(self.update(|s| s.hidden_peers = next_hidden))
+    }
     pub fn peer_gate(&self, ip: &str) -> Arc<Mutex<()>> {
         let mut gates = lock_safe(&self.peer_gates);
         if let Some(gate) = gates.get(ip).and_then(Weak::upgrade) {
@@ -593,6 +766,7 @@ impl Engine {
     fn record_network(&self, t: &tailscale::Tailnet) {
         let mut net = Network {
             at: Some(Instant::now()),
+            tailnet_id: t.tailnet_id.clone(),
             self_ip: t.self_ip.clone(),
             ..Default::default()
         };
@@ -673,6 +847,7 @@ impl Engine {
         }
     }
     pub fn verify_drive(&self, m: &MountCfg) -> Result<(), String> {
+        self.ensure_peer_allowed(&m.ip)?;
         let identity = self
             .verified_identity(&m.ip)
             .filter(|id| id.meta.matches(m))
@@ -724,6 +899,328 @@ impl Engine {
         *generation = generation.wrapping_add(1);
         Ok(())
     }
+    fn active_credentials(&self, cfg: &Config) -> Vec<config::CredMetaCfg> {
+        if *lock_safe(&self.security_has_file) {
+            lock_safe(&self.security).credentials.clone()
+        } else {
+            cfg.credentials.clone()
+        }
+    }
+
+    fn commit_security_with(
+        &self,
+        mut policy: SecurityPolicy,
+        key: &str,
+        save: impl FnOnce(&SecurityPolicy) -> Result<(), Msg>,
+    ) -> Result<(), String> {
+        self.ensure_writable()?;
+        self.ensure_security_ready()?;
+        if !*lock_safe(&self.security_has_file) && policy.credentials.is_empty() {
+            policy.credentials = lock_safe(&self.cfg).credentials.clone();
+        }
+        policy.sanitize();
+        if let Err(e) = save(&policy) {
+            self.update(|s| s.persistence_warning = Some(Notice::Text(e)));
+            return Err(tr(e).into());
+        }
+        let mut gens = lock_safe(&self.peer_gen);
+        *lock_safe(&self.security) = policy;
+        *lock_safe(&self.security_has_file) = true;
+        let generation = gens.entry(key.into()).or_default();
+        *generation = generation.wrapping_add(1);
+        drop(gens);
+
+        // DPAPI 저장소 초기화 완료를 config.json에 표시하고 레거시 평문 자격 증명 메타를 제거한다.
+        let needs_cfg_sync = {
+            let cfg = lock_safe(&self.cfg);
+            !cfg.security_policy_initialized || !cfg.credentials.is_empty()
+        };
+        if needs_cfg_sync {
+            let mut cfg = lock_safe(&self.cfg).clone();
+            cfg.security_policy_initialized = true;
+            cfg.credentials.clear();
+            let _ = self.commit(cfg, key);
+        }
+        Ok(())
+    }
+
+    pub fn firewall_plan(&self) -> security::FirewallPlan {
+        let net = lock_safe(&self.network);
+        let live: Vec<(String, String)> = if net.fresh() {
+            net.peers
+                .iter()
+                .map(|(ip, meta)| (meta.id.clone(), ip.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let tailnet_id = net.tailnet_id.clone();
+        drop(net);
+        lock_safe(&self.security).firewall_plan(&tailnet_id, &live)
+    }
+
+    pub fn record_applied_firewall(&self, fingerprint: Option<String>) -> Result<(), String> {
+        if self.security_store_blocked {
+            return Ok(());
+        }
+        let _write = lock_safe(&self.write_gate);
+        let mut policy = lock_safe(&self.security).clone();
+        policy.applied_firewall_fingerprint = fingerprint.unwrap_or_default();
+        self.commit_security_with(policy, "local-shares", security::save)
+    }
+
+    fn active_tailnet_id(&self) -> Result<String, String> {
+        let net = lock_safe(&self.network);
+        if net.fresh() && !net.tailnet_id.is_empty() {
+            Ok(net.tailnet_id.clone())
+        } else {
+            Err(tr(Msg::Unverified).into())
+        }
+    }
+
+    pub fn set_peer_blocked(
+        &self,
+        ip: &str,
+        peer_id: &str,
+        tailnet_id: &str,
+        name: &str,
+        blocked: bool,
+    ) -> Result<PeerBlockOutcome, String> {
+        self.ensure_writable()?;
+        self.ensure_security_ready()?;
+        let active_tailnet = self.active_tailnet_id()?;
+        let peer_id = peer_id.trim();
+        let tailnet_id = tailnet_id.trim();
+        if peer_id.is_empty() || tailnet_id.is_empty() || tailnet_id != active_tailnet {
+            return Err(tr(Msg::Unverified).into());
+        }
+        if !ip.is_empty() && !validate::is_tailscale_ip(ip) {
+            return Err(tr(Msg::Unverified).into());
+        }
+        let gate = if !ip.is_empty() {
+            Some(self.peer_gate(ip))
+        } else {
+            None
+        };
+        let _peer = gate.as_ref().map(|g| lock_safe(g));
+        let (mounts_to_disconnect, firewall_sync_needed, commit_warning) = {
+            let _write = lock_safe(&self.write_gate);
+            let mut policy = lock_safe(&self.security).clone();
+            policy
+                .blocked_peers
+                .retain(|e| !(e.tailnet_id == tailnet_id && e.peer_id == peer_id));
+            if blocked {
+                let tailnet_blocked_count = policy
+                    .blocked_peers
+                    .iter()
+                    .filter(|e| e.tailnet_id == tailnet_id)
+                    .count();
+                if tailnet_blocked_count >= security::MAX_FIREWALL_PEER_IPS {
+                    return Err(tr(Msg::PolicyLimit).into());
+                }
+                policy
+                    .inbound_allowed_peers
+                    .retain(|e| !(e.tailnet_id == tailnet_id && e.peer_id == peer_id));
+                policy.blocked_peers.push(PeerPolicyEntry {
+                    tailnet_id: tailnet_id.into(),
+                    peer_id: peer_id.into(),
+                    ip: ip.into(),
+                    name: name.into(),
+                });
+            }
+            let key = if ip.is_empty() { peer_id } else { ip };
+            self.commit_security_with(policy, key, security::save)?;
+
+            let mut disabled_mounts = Vec::new();
+            let mut commit_warning = None;
+            let mut cfg = lock_safe(&self.cfg).clone();
+            let has_managed = cfg.shares.iter().any(|s| s.managed) || cfg.pending_share.is_some();
+            if blocked {
+                for m in &mut cfg.mounts {
+                    let legacy = m.peer_id.is_empty() || m.tailnet_id.is_empty();
+                    let same_peer = (m.tailnet_id == tailnet_id && m.peer_id == peer_id)
+                        || (legacy && !ip.is_empty() && m.ip == ip);
+                    if same_peer {
+                        if m.enabled {
+                            m.enabled = false;
+                        }
+                        disabled_mounts.push(m.clone());
+                    }
+                }
+                if !disabled_mounts.is_empty() {
+                    if let Err(err) = self.commit(cfg, key) {
+                        commit_warning = Some(err);
+                    }
+                }
+            }
+            (disabled_mounts, has_managed, commit_warning)
+        };
+
+        let mut out = PeerBlockOutcome {
+            firewall_sync_needed,
+            ..Default::default()
+        };
+        if let Some(err) = commit_warning {
+            out.warnings.push(err);
+        }
+        if blocked {
+            let mut ips_to_clear: HashSet<String> = HashSet::new();
+            if validate::is_tailscale_ip(ip) {
+                ips_to_clear.insert(ip.to_owned());
+            }
+            for m in &mounts_to_disconnect {
+                if validate::is_tailscale_ip(&m.ip) {
+                    ips_to_clear.insert(m.ip.clone());
+                }
+                match mapped(m) {
+                    Ok(true) => match smb::unmount(&m.letter, false) {
+                        UnmountResult::Ok => out.unmounted_count += 1,
+                        UnmountResult::NotConnected => {}
+                        UnmountResult::OpenFiles => {
+                            out.open_files_skipped.push(format!("{}:", m.letter));
+                        }
+                        UnmountResult::Error(code) => {
+                            out.warnings
+                                .push(format!("{}: {}", m.letter, smb::err_text(code)));
+                        }
+                    },
+                    Ok(false) => {}
+                    Err(code) => {
+                        out.warnings
+                            .push(format!("{}: {}", m.letter, smb::err_text(code)));
+                    }
+                }
+            }
+            for target_ip in ips_to_clear {
+                self.clear_session(&target_ip);
+                lock_safe(&self.retries).retain(|(k, _), _| k != &target_ip);
+                match smb::disconnect_ipc_nonforce(&target_ip) {
+                    UnmountResult::OpenFiles => out.open_files_skipped.push("IPC$".into()),
+                    UnmountResult::Error(code) => out
+                        .warnings
+                        .push(i18n::windows_error(Msg::EndSession, code)),
+                    _ => {}
+                }
+            }
+            if !out.open_files_skipped.is_empty() {
+                out.warnings.push(tr(Msg::Busy).into());
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn set_inbound_policy(
+        &self,
+        restrict: bool,
+        allowed_peers: Vec<PeerPolicyEntry>,
+    ) -> Result<(), String> {
+        self.ensure_writable()?;
+        self.ensure_security_ready()?;
+        let current_tailnet = self.active_tailnet_id()?;
+        let _write = lock_safe(&self.write_gate);
+        let mut policy = lock_safe(&self.security).clone();
+        policy.inbound_restrict = restrict;
+        policy
+            .inbound_allowed_peers
+            .retain(|e| e.tailnet_id != current_tailnet);
+        for mut entry in allowed_peers {
+            let entry_tailnet = entry.tailnet_id.trim();
+            if entry_tailnet.is_empty() {
+                entry.tailnet_id = current_tailnet.clone();
+            } else if entry_tailnet != current_tailnet {
+                return Err(tr(Msg::Unverified).into());
+            } else {
+                entry.tailnet_id = entry_tailnet.into();
+            }
+            let entry_ip = entry.ip.trim();
+            if !entry_ip.is_empty() && !validate::is_tailscale_ip(entry_ip) {
+                return Err(tr(Msg::InvalidRequest).into());
+            }
+            entry.ip = entry_ip.into();
+            policy.inbound_allowed_peers.push(entry);
+        }
+        policy.sanitize();
+        let count = policy
+            .inbound_allowed_peers
+            .iter()
+            .filter(|e| e.tailnet_id == current_tailnet)
+            .count();
+        if count > security::MAX_FIREWALL_PEER_IPS {
+            return Err(tr(Msg::PolicyLimit).into());
+        }
+        self.commit_security_with(policy, "local-shares", security::save)
+    }
+
+    pub fn managed_lock_targets(&self) -> Vec<sharing::LockShareTarget> {
+        let cfg = lock_safe(&self.cfg);
+        let mut seen = HashSet::new();
+        let mut targets = Vec::new();
+        for s in &cfg.shares {
+            if s.managed
+                && validate::is_valid_share_name(&s.name)
+                && validate::local_drive(std::path::Path::new(&s.path))
+                && seen.insert(validate::share_key(&s.name))
+            {
+                targets.push(sharing::LockShareTarget {
+                    name: s.name.clone(),
+                    path: s.path.clone(),
+                });
+            }
+        }
+        if let Some(p) = &cfg.pending_share {
+            if validate::is_valid_share_name(&p.name)
+                && validate::local_drive(std::path::Path::new(&p.path))
+                && seen.insert(validate::share_key(&p.name))
+            {
+                targets.push(sharing::LockShareTarget {
+                    name: p.name.clone(),
+                    path: p.path.clone(),
+                });
+            }
+        }
+        targets
+    }
+
+    pub fn clear_stopped_shares(
+        &self,
+        stopped_names: &[String],
+        firewall_removed: bool,
+    ) -> Result<(), String> {
+        self.clear_stopped_shares_with(stopped_names, firewall_removed, config::save)
+    }
+
+    fn clear_stopped_shares_with(
+        &self,
+        stopped_names: &[String],
+        firewall_removed: bool,
+        save: impl FnOnce(&Config) -> Result<(), Msg>,
+    ) -> Result<(), String> {
+        let _write = lock_safe(&self.write_gate);
+        let keys: HashSet<_> = stopped_names
+            .iter()
+            .map(|n| validate::share_key(n))
+            .collect();
+        let mut cfg = lock_safe(&self.cfg).clone();
+        cfg.shares
+            .retain(|s| !(s.managed && keys.contains(&validate::share_key(&s.name))));
+        if cfg
+            .pending_share
+            .as_ref()
+            .is_some_and(|p| keys.contains(&validate::share_key(&p.name)))
+        {
+            cfg.pending_share = None;
+        }
+        cfg.firewall_cleanup_pending = !firewall_removed;
+        let cfg_res = self.commit_with(cfg, "local-shares", save);
+        self.update(|s| s.firewall_cleanup_pending = !firewall_removed);
+        if !self.security_store_blocked && !self.save_blocked {
+            let mut policy = lock_safe(&self.security).clone();
+            policy.applied_firewall_fingerprint.clear();
+            let _ = self.commit_security_with(policy, "local-shares", security::save);
+        }
+        cfg_res
+    }
+
     pub fn record_credential_meta(
         &self,
         ip: &str,
@@ -731,9 +1228,7 @@ impl Engine {
         username: &str,
     ) -> Result<(), String> {
         let _write = lock_safe(&self.write_gate);
-        let mut cfg = lock_safe(&self.cfg).clone();
-        cfg.credentials.retain(|c| c.ip != ip);
-        cfg.credentials.push(config::CredMetaCfg {
+        let entry = config::CredMetaCfg {
             ip: ip.into(),
             tailnet_id: id.meta.tailnet_id.clone(),
             peer_id: id.meta.id.clone(),
@@ -742,15 +1237,34 @@ impl Engine {
                 .filter(|c| !c.is_control())
                 .take(128)
                 .collect(),
-        });
-        self.commit(cfg, ip)
+        };
+        let mut policy = lock_safe(&self.security).clone();
+        if !*lock_safe(&self.security_has_file) && policy.credentials.is_empty() {
+            policy.credentials = lock_safe(&self.cfg).credentials.clone();
+        }
+        policy.credentials.retain(|c| c.ip != ip);
+        policy.credentials.push(entry);
+        // DPAPI security.dat에만 자격 증명 소유권 메타를 기록하고 평문 config.json 이중 저장을 중단한다.
+        self.commit_security_with(policy, ip, security::save)
     }
 
     pub fn remove_credential_meta(&self, ip: &str) -> Result<(), String> {
         let _write = lock_safe(&self.write_gate);
-        let mut cfg = lock_safe(&self.cfg).clone();
-        cfg.credentials.retain(|c| c.ip != ip);
-        self.commit(cfg, ip)
+        if !self.security_store_blocked {
+            let mut policy = lock_safe(&self.security).clone();
+            if !*lock_safe(&self.security_has_file) && policy.credentials.is_empty() {
+                policy.credentials = lock_safe(&self.cfg).credentials.clone();
+            }
+            policy.credentials.retain(|c| c.ip != ip);
+            let _ = self.commit_security_with(policy, ip, security::save);
+        }
+        let has_legacy = lock_safe(&self.cfg).credentials.iter().any(|c| c.ip == ip);
+        if has_legacy {
+            let mut cfg = lock_safe(&self.cfg).clone();
+            cfg.credentials.retain(|c| c.ip != ip);
+            return self.commit(cfg, ip);
+        }
+        Ok(())
     }
 
     pub fn set_firewall_cleanup_pending(&self, pending: bool) -> Result<(), String> {
@@ -941,7 +1455,11 @@ impl Engine {
         let local = if inspect {
             self.observations
                 .submit("local".into(), local_deadline, || {
-                    (smb::inspect_local_shares(), autostart_status_str())
+                    (
+                        smb::inspect_local_shares(),
+                        autostart_status_str(),
+                        security::inspect_host_smb_security(),
+                    )
                 })
         } else {
             None
@@ -992,17 +1510,60 @@ impl Engine {
             connected,
         );
         if inspect {
-            if let Some((items, start)) = receive_before(local, local_deadline) {
+            if let Some((items, start, posture)) = receive_before(local, local_deadline) {
                 if let (Some(pending), Ok(live)) = (pending, &items) {
                     self.recover_pending_share(pending, live);
                 }
                 observe_local(&mut next, &cfg, items, true);
                 next.autostart_status = start;
                 next.autostart = next.autostart_status == "registered";
+                next.host_smb1_enabled = posture.smb1_enabled;
+                next.host_insecure_guest = posture.insecure_guest_auth;
             } else {
                 observe_local(&mut next, &cfg, Err(1460), true);
             }
         }
+        let policy_snapshot = lock_safe(&self.security).clone();
+        next.security_store_blocked = self.security_store_blocked;
+        next.inbound_restrict = policy_snapshot.inbound_restrict;
+        next.peer_aliases = cfg.peer_aliases.clone();
+        next.hidden_peers = cfg.hidden_peers.clone();
+        next.blocked_peers = if connected && !next.tailnet_id.is_empty() {
+            policy_snapshot
+                .blocked_peers
+                .iter()
+                .filter(|e| e.tailnet_id == next.tailnet_id)
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        next.inbound_allowed_peers = if connected && !next.tailnet_id.is_empty() {
+            policy_snapshot
+                .inbound_allowed_peers
+                .iter()
+                .filter(|e| e.tailnet_id == next.tailnet_id)
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let has_managed = next.my_shares.iter().any(|s| s.managed);
+        let live_peers: Vec<(String, String)> = next
+            .peers
+            .iter()
+            .filter(|p| p.in_tailnet && !p.ipv6_only && validate::is_tailscale_ip(&p.ip))
+            .map(|p| (p.id.clone(), p.ip.clone()))
+            .collect();
+        let plan = policy_snapshot.firewall_plan(&next.tailnet_id, &live_peers);
+        let requires_non_default = !policy_snapshot.applied_firewall_fingerprint.is_empty()
+            || plan.inbound_restrict
+            || !plan.block_remote_ips.is_empty();
+        next.firewall_policy_stale = !self.security_store_blocked
+            && connected
+            && has_managed
+            && requires_non_default
+            && policy_snapshot.applied_firewall_fingerprint != plan.fingerprint();
         let current = lock_safe(&self.peer_gen);
         if *current != generations {
             return None;
@@ -1027,11 +1588,22 @@ impl Engine {
         cfg: &Config,
         tailnet: &str,
     ) {
+        let policy = lock_safe(&self.security).clone();
+        let cred_records = self.active_credentials(cfg);
+        for p in peers.iter_mut() {
+            p.blocked = self.security_store_blocked || policy.is_blocked(tailnet, &p.id);
+            p.inbound_allowed = !p.blocked && policy.is_inbound_allowed(tailnet, &p.id);
+            if p.blocked {
+                p.smb = false;
+                p.smb_probe_state = "blocked".into();
+            }
+        }
         let deadline = Instant::now() + Duration::from_secs(4);
         let ips: Vec<_> = peers
             .iter()
             .filter(|p| {
-                p.in_tailnet
+                !p.blocked
+                    && p.in_tailnet
                     && p.online
                     && self.is_verified_peer(&p.ip)
                     && (full || active.contains(p.ip.as_str()))
@@ -1071,12 +1643,21 @@ impl Engine {
             if !p.ipv6_only && !self.is_verified_peer(&p.ip) {
                 p.in_tailnet = false;
                 p.online = false;
+            } else if p.blocked {
+                p.smb = false;
+                p.smb_probe_state = "blocked".into();
             } else if let Some(open) = probes.get(&p.ip) {
                 p.smb = *open;
                 p.smb_probe_state = if *open { "open" } else { "closed" }.into();
             }
             if let Some(cred) = creds.remove(&p.ip) {
-                apply_credential(p, tailnet, cfg, cred);
+                apply_credential_records(
+                    p,
+                    tailnet,
+                    &cred_records,
+                    self.security_store_blocked,
+                    cred,
+                );
             } else if needs_credential_lookup(p, cfg, full) {
                 p.cred_check_failed = true;
             } else if let Some(prev) = old
@@ -1165,6 +1746,18 @@ impl Engine {
             return None;
         }
         let key = (m.ip.clone(), validate::share_key(&m.share));
+        if self.security_store_blocked {
+            let mut view = base_mount(m);
+            view.status = "error".into();
+            view.error = Some(Notice::Text(Msg::SecurityStoreBlocked));
+            return Some(view);
+        }
+        if lock_safe(&self.security).is_blocked(&m.tailnet_id, &m.peer_id) {
+            let mut view = observe_mount(m);
+            view.status = "blocked".into();
+            view.error = Some(Notice::Text(Msg::PeerBlocked));
+            return Some(view);
+        }
         if !self.is_verified_peer(&m.ip) || !self.meta(&m.ip).is_some_and(|meta| meta.matches(m)) {
             if let Some(retry) = lock_safe(&self.retries).get_mut(&key) {
                 retry.offline = None;
@@ -1339,6 +1932,7 @@ impl Engine {
         }
         let mut disconnected = false;
         if enabled {
+            self.ensure_peer_allowed(ip)?;
             let reserved: Vec<_> = cfg
                 .mounts
                 .iter()
@@ -1409,6 +2003,7 @@ impl Engine {
         check_target(ip, share)?;
         let new_letter = letter(new_letter)?;
         self.ensure_writable()?;
+        self.ensure_peer_allowed(ip)?;
         let gate = self.peer_gate(ip);
         let _peer = lock_safe(&gate);
         let _write = lock_safe(&self.write_gate);
@@ -1461,6 +2056,7 @@ impl Engine {
         m: &MountCfg,
         identity: &PeerIdentity,
     ) -> Result<Result<(), u32>, String> {
+        self.ensure_peer_allowed(&m.ip)?;
         let result = smb::mount(&m.letter, &m.ip, &m.share);
         if !self.matches_identity(&m.ip, identity) {
             // Only roll back a successful new mapping that still points to our UNC.
@@ -2370,5 +2966,311 @@ mod tests {
         let v = serde_json::to_value(MountView::default()).unwrap();
         assert_eq!(v.get("free"), Some(&serde_json::Value::Null));
         assert!(v.get("errorCode").is_some());
+    }
+
+    #[test]
+    fn security_store_blocked_fails_closed_for_mounts_and_credentials() {
+        let saved = MountCfg {
+            ip: "100.64.10.10".into(),
+            peer: "office-pc".into(),
+            share: "Docs".into(),
+            letter: "Y".into(),
+            enabled: true,
+            peer_id: "pc".into(),
+            tailnet_id: "net".into(),
+        };
+        let e = Engine::from_reports(
+            config::LoadReport {
+                config: Config {
+                    mounts: vec![saved.clone()],
+                    shares: vec![ShareCfg {
+                        name: "Docs".into(),
+                        path: r"D:\Docs".into(),
+                        read_only: true,
+                        managed: true,
+                        volume_serial: Some(1),
+                        file_index_high: Some(2),
+                        file_index_low: Some(3),
+                        exposure: None,
+                        other_writers: false,
+                        acl_verified: false,
+                    }],
+                    ..Default::default()
+                },
+                warning: None,
+                save_blocked: false,
+            },
+            SecurityLoadReport {
+                policy: SecurityPolicy::default(),
+                blocked: true,
+                warning: Some(Msg::SecurityStoreBlocked),
+                exists_on_disk: true,
+            },
+        );
+        {
+            let mut net = lock_safe(&e.network);
+            net.at = Some(Instant::now());
+            net.tailnet_id = saved.tailnet_id.clone();
+            net.peers.insert(
+                saved.ip.clone(),
+                PeerMeta {
+                    id: saved.peer_id.clone(),
+                    tailnet_id: saved.tailnet_id.clone(),
+                    online: true,
+                },
+            );
+        }
+        assert!(e.snapshot().security_store_blocked);
+        assert!(e.ensure_writable().is_ok());
+        assert!(e.ensure_security_ready().is_err());
+        assert!(e.ensure_peer_allowed(&saved.ip).is_err());
+        assert!(e.verify_drive(&saved).is_err());
+        assert!(e
+            .set_mount(&saved.ip, &saved.peer, &saved.share, true, None)
+            .is_err());
+        let view = e
+            .sync_mount(
+                &saved,
+                0,
+                "open",
+                true,
+                None,
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap();
+        assert_eq!(view.status, "error");
+        assert_eq!(view.error, Some(Notice::Text(Msg::SecurityStoreBlocked)));
+        // security.dat가 잠겨 있어도 기존 연결 해제와 긴급 잠금 후속 정리(config.json 갱신)는 허용되어야 한다.
+        assert!(e
+            .unmount_with(&saved.ip, &saved.share, false, |_, _| Ok(true), |_| Ok(()))
+            .is_ok());
+        assert!(e
+            .clear_stopped_shares_with(&["Docs".into()], false, |cfg| {
+                assert!(cfg.shares.is_empty());
+                assert!(cfg.firewall_cleanup_pending);
+                Ok(())
+            })
+            .is_ok());
+        assert!(e.snapshot().firewall_cleanup_pending);
+
+        // securityPolicyInitialized=true인데 security.dat가 삭제된 경우에도 Fail-Closed 차단되어야 한다.
+        let deleted = Engine::from_reports(
+            config::LoadReport {
+                config: Config {
+                    security_policy_initialized: true,
+                    ..Default::default()
+                },
+                warning: None,
+                save_blocked: false,
+            },
+            SecurityLoadReport {
+                policy: SecurityPolicy::default(),
+                blocked: false,
+                warning: None,
+                exists_on_disk: false,
+            },
+        );
+        assert!(deleted.snapshot().security_store_blocked);
+        assert!(deleted.ensure_security_ready().is_err());
+
+        let mut p = PeerView {
+            in_tailnet: true,
+            id: "pc".into(),
+            ip: saved.ip.clone(),
+            ..Default::default()
+        };
+        apply_credential_records(
+            &mut p,
+            "net",
+            &[config::CredMetaCfg {
+                ip: saved.ip,
+                tailnet_id: "net".into(),
+                peer_id: "pc".into(),
+                username: "Alex".into(),
+            }],
+            true,
+            smb::CredInfo {
+                exists: true,
+                username: Some("Alex".into()),
+                error: None,
+            },
+        );
+        assert!(p.cred_check_failed && p.saved_user.is_none());
+    }
+
+    #[test]
+    fn blocked_peer_refuses_outbound_access_but_still_allows_unmount() {
+        let (e, saved) = saved_mount_with_offline_peer();
+        lock_safe(&e.security).blocked_peers.push(PeerPolicyEntry {
+            tailnet_id: saved.tailnet_id.clone(),
+            peer_id: saved.peer_id.clone(),
+            ip: saved.ip.clone(),
+            name: saved.peer.clone(),
+        });
+        assert!(e.is_peer_blocked_ip(&saved.ip));
+        assert!(e.ensure_peer_allowed(&saved.ip).is_err());
+        assert!(e.verify_drive(&saved).is_err());
+        assert!(e
+            .set_mount(&saved.ip, &saved.peer, &saved.share, true, None)
+            .is_err());
+        let view = e
+            .sync_mount(
+                &saved,
+                0,
+                "open",
+                true,
+                None,
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap();
+        assert_eq!(view.status, "blocked");
+        assert_eq!(view.error, Some(Notice::Text(Msg::PeerBlocked)));
+        // 차단된 피어의 기존 드라이브 해제는 정상 허용되어야 한다.
+        assert!(e
+            .unmount_with(&saved.ip, &saved.share, false, |_, _| Ok(true), |_| Ok(()))
+            .is_ok());
+    }
+
+    #[test]
+    fn peer_alias_and_hidden_peers_sanitize_and_update_snapshot() {
+        let e = Engine::from_report(config::LoadReport {
+            config: Config::default(),
+            warning: None,
+            save_blocked: false,
+        });
+        // 공백/제어문자 제거 + 40자 제한
+        let long_alias = format!("  My\nNAS-{}  ", "x".repeat(60));
+        let snap = e
+            .set_peer_alias_with("peer-1", Some(&long_alias), |_| Ok(()))
+            .unwrap();
+        let saved_alias = snap.peer_aliases.get("peer-1").unwrap();
+        assert_eq!(saved_alias.chars().count(), config::MAX_PEER_ALIAS_LEN);
+        assert!(saved_alias.starts_with("MyNAS-"));
+
+        // 빈 문자열/None은 별칭 삭제
+        let snap2 = e
+            .set_peer_alias_with("peer-1", Some("   "), |_| Ok(()))
+            .unwrap();
+        assert!(!snap2.peer_aliases.contains_key("peer-1"));
+
+        // 잘못된 빈 peer_id 거부
+        assert!(e
+            .set_peer_alias_with("   ", Some("Work"), |_| Ok(()))
+            .is_err());
+
+        // 숨김 목록 중복 제거 + 공백/제어문자 필터 + 복원
+        let snap3 = e
+            .set_hidden_peers_with(
+                vec![
+                    "peer-a".into(),
+                    "peer-a".into(),
+                    "   ".into(),
+                    "peer-b\r\n".into(),
+                ],
+                |_| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(snap3.hidden_peers, vec!["peer-a", "peer-b"]);
+
+        let snap4 = e.set_hidden_peers_with(vec![], |_| Ok(())).unwrap();
+        assert!(snap4.hidden_peers.is_empty());
+
+        // 제어문자 패딩 공백 거부 + BiDi 스푸핑 문자 제거 + 과다 숨김 목록 거부
+        assert!(config::sanitize_peer_id("\x01   \x02").is_none());
+        assert_eq!(
+            config::sanitize_peer_alias("  \u{202E}NAS\u{200F}  ").as_deref(),
+            Some("NAS")
+        );
+        let too_many: Vec<String> = (0..=config::MAX_UI_PREF_PEERS * 2)
+            .map(|i| format!("peer-{i}"))
+            .collect();
+        assert!(e.set_hidden_peers_with(too_many, |_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn cold_start_hides_policy_entries_and_mutations_require_matching_fresh_tailnet() {
+        let mut policy = SecurityPolicy::default();
+        policy.blocked_peers.push(PeerPolicyEntry {
+            tailnet_id: "net-a".into(),
+            peer_id: "p1".into(),
+            ip: "100.64.0.10".into(),
+            name: "Alpha".into(),
+        });
+        policy.inbound_allowed_peers.push(PeerPolicyEntry {
+            tailnet_id: "net-b".into(),
+            peer_id: "p2".into(),
+            ip: "100.64.0.20".into(),
+            name: "Beta".into(),
+        });
+        let e = Engine::from_reports(
+            config::LoadReport {
+                config: Config::default(),
+                warning: None,
+                save_blocked: false,
+            },
+            SecurityLoadReport {
+                policy,
+                blocked: false,
+                warning: None,
+                exists_on_disk: true,
+            },
+        );
+        // 콜드 스타트(미연결) 스냅샷에는 어느 테일넷의 규칙도 노출하지 않는다.
+        assert!(e.snapshot().blocked_peers.is_empty());
+        assert!(e.snapshot().inbound_allowed_peers.is_empty());
+
+        // 미연결 상태에서 차단 해제/허용 정책 변경 모두 거부한다.
+        assert!(e
+            .set_peer_blocked("100.64.0.10", "p1", "net-a", "Alpha", false)
+            .is_err());
+        assert!(e.set_inbound_policy(true, vec![]).is_err());
+
+        // 활성 테일넷이 net-a일 때 타 테일넷(net-b) 변경 및 비-IPv4 입력 거부.
+        {
+            let mut net = lock_safe(&e.network);
+            net.at = Some(Instant::now());
+            net.tailnet_id = "net-a".into();
+        }
+        assert!(e
+            .set_peer_blocked("100.64.0.20", "p2", "net-b", "Beta", false)
+            .is_err());
+        assert!(e
+            .set_inbound_policy(
+                true,
+                vec![PeerPolicyEntry {
+                    tailnet_id: "net-b".into(),
+                    peer_id: "p2".into(),
+                    ip: "100.64.0.20".into(),
+                    name: "Beta".into(),
+                }]
+            )
+            .is_err());
+        assert!(e
+            .set_inbound_policy(
+                true,
+                vec![PeerPolicyEntry {
+                    tailnet_id: "net-a".into(),
+                    peer_id: "p3".into(),
+                    ip: "fd7a:115c:a1e0::1".into(),
+                    name: "IPv6Only".into(),
+                }]
+            )
+            .is_err());
+
+        // 연결 해제 시 invalidate_peers가 tailnet_id와 규칙 목록을 비운다.
+        let mut s = Snapshot {
+            tailnet_id: "net-a".into(),
+            blocked_peers: vec![PeerPolicyEntry {
+                tailnet_id: "net-a".into(),
+                peer_id: "p1".into(),
+                ip: "100.64.0.10".into(),
+                name: "Alpha".into(),
+            }],
+            ..Default::default()
+        };
+        invalidate_peers(&mut s);
+        assert!(s.tailnet_id.is_empty());
+        assert!(s.blocked_peers.is_empty());
+        assert!(s.inbound_allowed_peers.is_empty());
     }
 }

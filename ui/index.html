@@ -33,10 +33,14 @@
     </button>
   </nav>
   <main>
-    <section id="remote" role="tabpanel" aria-labelledby="remote-tab" tabindex="0">
+    <section id="remote" role="tabpanel" aria-labelledby="remote-tab">
       <div id="quick" hidden>
         <h2 id="drives-label"><span data-i18n="quick"></span> <span id="drives-count" class="count">0</span></h2>
         <div id="drives" aria-labelledby="drives-label"></div>
+      </div>
+      <div id="remote-security-blocked" class="notice danger" role="alert" hidden>
+        <strong data-i18n="securityBlockedTitle"></strong>
+        <p data-i18n="securityBlockedDetail"></p>
       </div>
       <div id="setup" class="card" role="status">
         <h2 id="setup-title" data-i18n="initializing"></h2>
@@ -59,15 +63,50 @@
           <button id="errors" type="button" class="outline" aria-pressed="false" data-i18n="errors"></button>
         </div>
         <div class="section-line"><h2 id="peers-label"></h2><span id="observed"></span></div>
-        <div id="peers" aria-labelledby="peers-label"></div>
-        <p id="empty" class="empty" hidden></p>
+        <div class="peer-scroll">
+          <div id="peers" aria-labelledby="peers-label"></div>
+          <p id="empty" class="empty" hidden></p>
+          <div id="hidden-empty" class="empty hidden-empty" hidden>
+            <strong data-i18n="allHidden"></strong>
+            <div class="cluster">
+              <button id="hidden-empty-show" type="button" class="outline"></button>
+              <button id="hidden-empty-restore" type="button" class="outline" data-i18n="showAll"></button>
+            </div>
+          </div>
+          <div id="hidden-bar" hidden>
+            <button id="hidden-toggle" type="button" aria-expanded="false" aria-controls="peers"></button>
+            <button id="hidden-restore-all" type="button" data-i18n="showAll" hidden></button>
+          </div>
+        </div>
       </div>
     </section>
-    <section id="local" role="tabpanel" aria-labelledby="local-tab" tabindex="0" hidden>
-      <div class="local-section">
-        <div class="section-line">
-          <h2><span data-i18n="myFolders"></span><span id="managed-count" class="count">0</span></h2>
-          <button id="add" class="primary" type="button" disabled data-i18n="add"></button>
+    <section id="local" role="tabpanel" aria-labelledby="local-tab" hidden>
+      <div class="section-line local-head">
+        <h2><span data-i18n="myFolders"></span><span id="managed-count" class="count">0</span></h2>
+        <button id="add" class="primary" type="button" disabled data-i18n="add"></button>
+      </div>
+      <div id="local-security-bar">
+        <div class="mode">
+          <span id="security-mode"></span>
+          <span id="blocked-count" class="access-pill danger" hidden></span>
+        </div>
+        <div class="bar-actions">
+          <button type="button" id="open-security-settings" class="outline" data-i18n="securitySettings" aria-haspopup="dialog"></button>
+          <button type="button" id="emergency-lock" class="primary danger" data-i18n="emergencyLock" hidden></button>
+        </div>
+      </div>
+      <div class="local-scroll">
+        <div id="local-security-blocked" class="notice danger" role="alert" hidden>
+          <strong data-i18n="securityBlockedTitle"></strong>
+          <p data-i18n="securityBlockedDetail"></p>
+        </div>
+        <div id="host-security" class="notice warn" role="alert" hidden>
+          <strong data-i18n="hostSecurityTitle"></strong>
+          <p id="host-security-detail"></p>
+        </div>
+        <div id="firewall-stale" class="notice warn" role="alert" hidden>
+          <p data-i18n="firewallStale"></p>
+          <button id="sync-firewall" type="button" class="outline" data-i18n="syncFirewall"></button>
         </div>
         <div id="cleanup-pending" class="notice warn" role="alert" hidden>
           <p data-i18n="cleanupPending"></p>
@@ -80,20 +119,23 @@
         <div id="managed" class="cards"></div>
         <p id="no-local" class="empty" data-i18n="noLocal"></p>
         <div class="account card">
-          <div class="section-line"><h3 id="self" data-i18n="thisPC"></h3><button type="button" id="copy-account" disabled data-i18n="copyAccount"></button></div>
+          <div class="section-line">
+            <h3 id="self" data-i18n="thisPC"></h3>
+            <button type="button" id="copy-account" disabled data-i18n="copyAccount"></button>
+          </div>
           <strong id="account" class="selectable" data-i18n="checking"></strong>
           <p data-i18n="accountTip"></p>
         </div>
-      </div>
-      <div id="external-group" hidden>
-        <h2 data-i18n="external"></h2>
-        <div id="external" class="cards"></div>
+        <div id="external-group" hidden>
+          <h2 data-i18n="external"></h2>
+          <div id="external" class="cards"></div>
+        </div>
       </div>
     </section>
   </main>
   <aside id="toast" hidden>
     <div id="toast-message" class="selectable" role="status" tabindex="0"></div>
-    <div class="actions"><button id="copy-toast" type="button" data-i18n="copyError"></button><button id="close-toast" type="button" data-i18n="close"></button></div>
+    <div class="actions"><button id="toast-action" type="button" hidden></button><button id="copy-toast" type="button" data-i18n="copyError"></button><button id="close-toast" type="button" data-i18n="close"></button></div>
   </aside>
   <footer>
     <button id="warning" type="button" class="warn" hidden></button>
@@ -103,22 +145,129 @@
     </div>
   </footer>
   <dialog id="preferences" aria-labelledby="preferences-title">
-    <div class="section-line">
+    <div class="section-line pref-head">
       <h2 id="preferences-title" data-i18n="settings"></h2>
-      <button id="close-settings" type="button" data-i18n-title="close" data-i18n-aria="close" autofocus></button>
+      <button id="close-settings" type="button" data-i18n-title="close" data-i18n-aria="close"></button>
     </div>
-    <h3 id="language-label" data-i18n="language"></h3>
-    <div class="options" role="group" aria-labelledby="language-label" id="languages"></div>
-    <h3 id="theme-label" data-i18n="theme"></h3>
-    <div class="options" role="group" aria-labelledby="theme-label" id="themes"></div>
-    <h3 data-i18n="about"></h3>
-    <strong>TailnetMount <span id="version"></span> · GPL-3.0-only</strong>
-    <p data-i18n="subtitle"></p>
-    <p data-i18n="disclaimer"></p>
-    <div class="cluster">
-      <button id="website" type="button" data-i18n="site"></button>
-      <button id="github" type="button">GitHub</button>
-      <button id="license" type="button" data-i18n="license"></button>
+    <div class="pref-tabs" role="tablist" aria-labelledby="preferences-title">
+      <button type="button" role="tab" id="pref-tab-security" aria-selected="true" aria-controls="pref-panel-security" data-i18n="tabSecurity"></button>
+      <button type="button" role="tab" id="pref-tab-general" aria-selected="false" aria-controls="pref-panel-general" tabindex="-1" data-i18n="tabGeneral"></button>
+      <button type="button" role="tab" id="pref-tab-about" aria-selected="false" aria-controls="pref-panel-about" tabindex="-1" data-i18n="tabAbout"></button>
+    </div>
+    <div class="settings-body">
+      <div id="pref-panel-security" role="tabpanel" aria-labelledby="pref-tab-security">
+        <div class="set-group">
+          <h3 data-i18n="groupInbound"></h3>
+          <div class="set-card">
+            <label class="kv">
+              <span class="lbl"><span data-i18n="inboundRestrict"></span><small id="inbound-hint"></small></span>
+              <input type="checkbox" role="switch" class="switch" id="inbound-restrict" aria-describedby="inbound-hint" disabled>
+            </label>
+            <div id="inbound-peers" class="allow-list" hidden></div>
+            <div class="kv">
+              <span class="lbl" data-i18n="firewallRule"></span>
+              <span class="val"><span id="firewall-status" class="badge" role="status"></span></span>
+              <button type="button" id="settings-sync-firewall" class="primary wide" data-i18n="syncFirewall" hidden></button>
+              <button type="button" id="settings-retry-cleanup" class="outline wide" data-i18n="retryCleanup" hidden></button>
+            </div>
+          </div>
+        </div>
+        <div class="set-group">
+          <h3 id="peer-rules-label" data-i18n="groupRules"></h3>
+          <div class="set-card">
+            <div id="peer-rules" class="rule-list" role="group" aria-labelledby="peer-rules-label"></div>
+            <p id="no-rules" data-i18n="noRules"></p>
+          </div>
+        </div>
+        <div class="set-group">
+          <h3 data-i18n="groupHost"></h3>
+          <div class="set-card">
+            <div class="kv"><span class="lbl" data-i18n="storeLabel"></span><span class="val"><span id="status-store" class="badge"></span></span></div>
+            <div class="kv"><span class="lbl" data-i18n="smb1Label"></span><span class="val"><span id="status-smb1" class="badge"></span></span></div>
+            <div class="kv"><span class="lbl" data-i18n="guestLabel"></span><span class="val"><span id="status-guest" class="badge"></span></span></div>
+            <div class="kv"><span class="lbl"><span data-i18n="encryptLabel"></span><small data-i18n="encryptHint"></small></span><span class="val"><span class="badge ok" data-i18n="encryptOn"></span></span></div>
+          </div>
+        </div>
+        <div class="set-group">
+          <h3 data-i18n="emergencyLock"></h3>
+          <div class="set-card">
+            <div class="kv">
+              <span class="lbl"><small data-i18n="emergencyHint"></small></span>
+              <span class="val"><span id="emergency-status" class="badge"></span></span>
+              <button type="button" id="settings-emergency-lock" class="danger outline wide" data-i18n="emergencyLockAction" disabled></button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div id="pref-panel-general" role="tabpanel" aria-labelledby="pref-tab-general" hidden>
+        <div class="set-group">
+          <h3 data-i18n="groupWindow"></h3>
+          <div class="set-card">
+            <label class="kv">
+              <span class="lbl" data-i18n="autostart"></span>
+              <input type="checkbox" role="switch" class="switch" id="pref-autostart" disabled>
+            </label>
+            <label class="kv">
+              <span class="lbl"><span data-i18n="pin"></span><small data-i18n="pinHint"></small></span>
+              <input type="checkbox" role="switch" class="switch" id="pref-pin" disabled>
+            </label>
+          </div>
+        </div>
+        <div class="set-group">
+          <h3 data-i18n="groupDisplay"></h3>
+          <div class="set-card">
+            <div class="kv stack">
+              <span class="lbl" id="language-label" data-i18n="language"></span>
+              <div class="options" role="group" aria-labelledby="language-label" id="languages"></div>
+            </div>
+            <div class="kv stack">
+              <span class="lbl" id="theme-label" data-i18n="theme"></span>
+              <div class="options" role="group" aria-labelledby="theme-label" id="themes"></div>
+            </div>
+          </div>
+        </div>
+        <div class="set-group">
+          <h3 data-i18n="groupPeers"></h3>
+          <div class="set-card">
+            <div class="kv">
+              <span class="lbl"><span data-i18n="hiddenPCs"></span> <span id="pref-hidden-count" class="count"></span></span>
+              <button type="button" id="pref-restore-hidden" class="outline" data-i18n="showAll" disabled></button>
+            </div>
+            <div class="kv">
+              <span class="lbl"><span data-i18n="aliasesLabel"></span> <span id="pref-alias-count" class="count"></span></span>
+              <button type="button" id="pref-clear-aliases" class="outline" data-i18n="clearAliases" disabled></button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div id="pref-panel-about" role="tabpanel" aria-labelledby="pref-tab-about" hidden>
+        <div class="set-group">
+          <div class="set-card about-card">
+            <div class="about-title">
+              <img src="app-icon.png" width="40" height="40" alt="" draggable="false">
+              <div>
+                <strong>TailnetMount <span id="version"></span> · GPL-3.0-only</strong>
+                <p data-i18n="subtitle"></p>
+              </div>
+            </div>
+            <p data-i18n="disclaimer"></p>
+            <div class="cluster">
+              <button id="website" type="button" class="outline" data-i18n="site"></button>
+              <button id="github" type="button" class="outline">GitHub</button>
+              <button id="license" type="button" class="outline" data-i18n="license"></button>
+            </div>
+          </div>
+        </div>
+        <div class="set-group">
+          <h3 data-i18n="thisPC"></h3>
+          <div class="set-card">
+            <div class="kv">
+              <span class="lbl"><span id="pref-self"></span><small id="pref-account" class="selectable"></small></span>
+              <button type="button" id="pref-copy-account" class="outline" data-i18n="copyAccount" disabled></button>
+            </div>
+          </div>
+        </div>
+      </div>
     </div>
   </dialog>
   <dialog id="sheet" aria-modal="true" aria-labelledby="sheet-title" aria-describedby="sheet-description">

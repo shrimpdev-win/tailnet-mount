@@ -1,31 +1,23 @@
 :root {
   color-scheme: light dark;
-  --panel: #ffffff;
-  --soft: #f3f7ff;
-  --soft-hover: #eaf1ff;
+  --panel: #f7f9fa;
+  --card: #ffffff;
+  --soft: #ebf0f1;
+  --soft-hover: #e1e8ea;
   --chip: #ffffff;
-  --line: #dfe7f5;
-  --text: #152136;
-  --muted: #4b5a73;
-  --brand: #1f5be5;
-  --brand-hover: #1749bd;
+  --line: #d6dfe3;
+  --text: #111820;
+  --muted: #495863;
+  --brand: #0f766e;
+  --brand-hover: #0c625b;
   --brand-ink: #ffffff;
-  --brand-soft: #e9f1ff;
-  --link: #1c50cc;
-  --stage-a: #eef4ff;
-  --stage-b: #fff7ea;
-  --stage-err-a: #fff1f3;
-  --stage-err-b: #fff8ee;
-  --bad: #be1d38;
-  --mesh: #60a5fa;
-  --pc-body: #ffffff;
-  --pc-stroke: #93c5fd;
-  --pc-screen: #dbeafe;
-  --folder: #2463eb;
-  --face: #ffffff;
-  --eye: #152136;
-  --z-bg: #2463eb;
-  --z-ink: #ffffff;
+  --brand-soft: #e3f4f1;
+  --link: #0d6a62;
+  --stage-a: #ffffff;
+  --stage-b: #edf5f4;
+  --stage-err-a: #fff3f5;
+  --stage-err-b: #fff7f0;
+  --bad: #be123c;
   font: 13px/1.45 "Segoe UI Variable Text", "Segoe UI", "Malgun Gothic", "Yu Gothic UI", "Microsoft YaHei UI", sans-serif;
   color: var(--text);
   background: var(--panel);
@@ -35,32 +27,24 @@
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --panel: #141b2c;
-    --soft: #1d2740;
-    --soft-hover: #243150;
-    --chip: #1e2a45;
-    --line: #2d3b5c;
-    --text: #f3f7ff;
-    --muted: #a6b7d6;
-    --brand: #73a8ff;
-    --brand-hover: #8cb8ff;
-    --brand-ink: #0a1428;
-    --brand-soft: #1c2f54;
-    --link: #9cc2ff;
-    --stage-a: #1a243d;
-    --stage-b: #242336;
-    --stage-err-a: #2c1d28;
-    --stage-err-b: #241f31;
-    --bad: #ff8fa3;
-    --mesh: #6ea3ff;
-    --pc-body: #23304d;
-    --pc-stroke: #6ea3ff;
-    --pc-screen: #172138;
-    --folder: #4f8dff;
-    --face: #f6f9ff;
-    --eye: #121c30;
-    --z-bg: #4f8dff;
-    --z-ink: #0a1428;
+    --panel: #14171b;
+    --card: #1b2026;
+    --soft: #21272f;
+    --soft-hover: #29313b;
+    --chip: #1c2229;
+    --line: #2e3742;
+    --text: #f1f5f7;
+    --muted: #a3b2be;
+    --brand: #2dd4bf;
+    --brand-hover: #5eead4;
+    --brand-ink: #071917;
+    --brand-soft: #142f2d;
+    --link: #5eead4;
+    --stage-a: #1a2026;
+    --stage-b: #162626;
+    --stage-err-a: #291a20;
+    --stage-err-b: #241d22;
+    --bad: #fb7185;
   }
 }
 
@@ -78,7 +62,7 @@ html, body {
 body {
   display: flex;
   flex-direction: column;
-  padding: 16px 22px 18px;
+  padding: 14px 20px 16px;
 }
 
 button {
@@ -115,7 +99,7 @@ header {
   align-items: center;
   justify-content: space-between;
   flex: none;
-  height: 30px;
+  height: 28px;
 }
 
 #languages {
@@ -173,36 +157,59 @@ header {
 }
 #close svg { width: 15px; height: 15px; }
 
-.mascot-stage {
-  position: relative;
+.brand-stage {
   flex: none;
-  height: 126px;
+  height: 74px;
   margin: 12px 0 14px;
-  border-radius: 20px;
+  padding: 0 16px;
+  border-radius: 16px;
   border: 1px solid var(--line);
   background-color: var(--stage-a);
   background-image: linear-gradient(135deg, var(--stage-a) 0%, var(--stage-b) 100%);
   display: flex;
-  flex-direction: column;
   align-items: center;
-  justify-content: flex-end;
-  padding: 8px 10px 6px;
-  overflow: hidden;
 }
-body[data-mood="error"] .mascot-stage {
+body[data-mood="error"] .brand-stage {
   background-color: var(--stage-err-a);
   background-image: linear-gradient(135deg, var(--stage-err-a) 0%, var(--stage-err-b) 100%);
 }
 
-.stage-bar {
-  position: absolute;
-  top: 8px;
-  left: 10px;
-  right: 10px;
+.brand-identity {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  gap: 14px;
+  width: 100%;
+  min-width: 0;
+}
+
+.brand-mark {
+  width: 46px;
+  height: 46px;
+  flex: none;
+  display: block;
+  object-fit: contain;
+}
+
+.brand-copy {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+}
+
+.brand-row {
+  display: flex;
+  align-items: center;
   gap: 8px;
+  min-width: 0;
+}
+
+.brand-name {
+  font: 700 16px/20px "Segoe UI Variable Display", "Segoe UI", "Malgun Gothic", "Yu Gothic UI", "Microsoft YaHei UI", sans-serif;
+  letter-spacing: -0.02em;
+  color: var(--text);
 }
 
 .ver-chip, .req-chip {
@@ -210,7 +217,7 @@ body[data-mood="error"] .mascot-stage {
   align-items: center;
   gap: 4px;
   height: 22px;
-  padding: 0 9px;
+  padding: 0 8px;
   border-radius: 999px;
   background: var(--chip);
   border: 1px solid var(--line);
@@ -218,48 +225,10 @@ body[data-mood="error"] .mascot-stage {
   font-weight: 700;
   line-height: 1;
 }
-.ver-chip { color: var(--muted); }
+.ver-chip { color: var(--muted); font-family: Consolas, "Cascadia Mono", monospace; }
 .req-chip { color: var(--link); }
 .req-chip:hover:not(:disabled) { border-color: var(--link); }
 .req-chip svg { width: 13px; height: 13px; }
-
-.mascot-svg {
-  width: 214px;
-  height: 92px;
-  display: block;
-  stroke: none;
-}
-.svg-mesh {
-  fill: none;
-  stroke: var(--mesh);
-  stroke-width: 2.3;
-  stroke-dasharray: 5 5;
-  stroke-linecap: round;
-  opacity: 0.7;
-}
-.svg-pc-body { fill: var(--pc-body); stroke: var(--pc-stroke); stroke-width: 2; }
-.svg-pc-screen { fill: var(--pc-screen); }
-.svg-pc-stand { fill: var(--pc-stroke); }
-.svg-z-badge { fill: var(--z-bg); }
-.svg-z-glyph { fill: none; stroke: var(--z-ink); stroke-width: 2.3; stroke-linecap: round; stroke-linejoin: round; }
-.svg-z-dot { fill: var(--z-ink); }
-.svg-folder { fill: var(--folder); }
-.svg-face { fill: var(--face); }
-.svg-eye { fill: var(--eye); }
-.svg-mouth { fill: none; stroke: var(--eye); stroke-width: 2.3; stroke-linecap: round; }
-.svg-sparkles { opacity: 0; transition: opacity 0.25s ease; }
-body[data-mood="done"] .svg-sparkles { opacity: 1; }
-.spark-gold { fill: #f59e0b; }
-.spark-mint { fill: #10b981; }
-
-.bob {
-  animation: bob 2.8s ease-in-out infinite;
-  transform-origin: center;
-}
-@keyframes bob {
-  0%, 100% { transform: translateY(0); }
-  50% { transform: translateY(-3.5px); }
-}
 
 main {
   display: flex;
@@ -278,11 +247,11 @@ section {
 h1, p, pre { margin: 0; }
 
 h1 {
-  font: 800 20px/26px "Segoe UI Variable Display", "Segoe UI", "Malgun Gothic", "Yu Gothic UI", "Microsoft YaHei UI", sans-serif;
+  font: 800 19px/25px "Segoe UI Variable Display", "Segoe UI", "Malgun Gothic", "Yu Gothic UI", "Microsoft YaHei UI", sans-serif;
   letter-spacing: -0.025em;
   text-align: center;
 }
-:lang(ja) h1 { font-size: 18px; }
+:lang(ja) h1 { font-size: 17.5px; }
 
 .lead, .center p {
   margin-top: 4px;
@@ -304,15 +273,15 @@ h1 {
   width: 100%;
   min-height: 54px;
   padding: 10px 14px;
-  border-radius: 16px;
+  border-radius: 14px;
   border: 1.5px solid var(--line);
-  background: var(--soft);
+  background: var(--card);
   justify-content: space-between;
   gap: 10px;
   text-align: left;
   transition: border-color 0.15s ease, background 0.15s ease;
 }
-.pill-opt:hover { background: var(--soft-hover); }
+.pill-opt:hover { background: var(--soft); }
 .pill-opt[aria-checked="true"] {
   border-color: var(--brand);
   background: var(--brand-soft);
@@ -359,16 +328,16 @@ h1 {
 
 .primary {
   width: 100%;
-  height: 46px;
+  height: 44px;
   margin-top: 14px;
   padding: 0 18px;
-  border-radius: 16px;
+  border-radius: 13px;
   background: var(--brand);
   color: var(--brand-ink);
   font-size: 14px;
   font-weight: 800;
   gap: 8px;
-  box-shadow: 0 8px 18px rgba(31, 91, 229, 0.24);
+  box-shadow: 0 6px 16px rgba(15, 118, 110, 0.22);
 }
 .primary:hover { background: var(--brand-hover); }
 .primary.compact {
@@ -376,7 +345,7 @@ h1 {
   min-width: 104px;
   height: 36px;
   margin-top: 0;
-  border-radius: 12px;
+  border-radius: 10px;
   font-size: 13px;
 }
 
@@ -384,14 +353,14 @@ h1 {
   width: 100%;
   height: 40px;
   padding: 0 16px;
-  border-radius: 14px;
+  border-radius: 12px;
   border: 1.5px solid var(--line);
-  background: var(--soft);
+  background: var(--card);
   color: var(--text);
   font-size: 12.5px;
   font-weight: 700;
 }
-.secondary:hover { background: var(--soft-hover); }
+.secondary:hover { background: var(--soft); }
 
 .meta {
   display: flex;
@@ -448,9 +417,9 @@ pre {
   overflow: auto;
   min-height: 0;
   flex: 1;
-  background: var(--soft);
+  background: var(--card);
   border: 1px solid var(--line);
-  border-radius: 14px;
+  border-radius: 12px;
   margin: 10px 0 12px;
   padding: 12px;
   font: 11.5px/1.5 "Segoe UI", sans-serif;
@@ -485,7 +454,7 @@ progress {
   appearance: none;
   border: 0;
   width: 100%;
-  height: 10px;
+  height: 9px;
   margin-top: 4px;
 }
 progress::-webkit-progress-bar {
@@ -500,7 +469,6 @@ progress::-webkit-progress-value {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .bob { animation: none; }
   * { transition: none !important; }
   progress::-webkit-progress-value { transition: none; }
 }

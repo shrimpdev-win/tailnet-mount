@@ -9,19 +9,12 @@ let strings, stage = "verify", screenId = "start", hasTailscale = false;
 let errorKey = "installError", retry = () => show("start"), previous = "start", linkKey;
 const text = key => strings[key][languages.indexOf(locale)];
 const steps = {verify: 15, install: 59, options: 91};
-const mouths = {
-  ready: "M104 58 Q110 63.5 116 58",
-  busy: "M106 59 Q110 61 114 59",
-  done: "M103 57.5 Q110 65 117 57.5",
-  error: "M104 62 Q110 56.5 116 62"
-};
 
 function syncChrome(id) {
   const dotIdx = id === "done" ? 2 : (id === "progress" || id === "error" ? 1 : 0);
   const mood = id === "done" ? "done" : id === "error" ? "error" : id === "progress" ? "busy" : "ready";
   ["d1", "d2", "d3"].forEach((dotId, idx) => $(dotId).classList.toggle("on", idx === dotIdx));
   document.body.dataset.mood = mood;
-  $("mascotMouth").setAttribute("d", mouths[mood]);
 }
 
 function translate() {
@@ -78,6 +71,7 @@ window.setupUpdate = msg => {
       $("path").textContent = msg.path || "%LOCALAPPDATA%\\TailnetMount";
       $("location").title = $("path").textContent;
       show("start");
+      requestAnimationFrame(window.recheckFit);
       break;
     case "progress":
       stage = msg.stage;
@@ -128,4 +122,6 @@ $("retry").onclick = () => retry();
 document.addEventListener("keydown", e => {
   if (e.key === "Escape" && !e.repeat) closeView();
 });
+window.recheckFit = () => send("fit_size", {css_width: innerWidth, css_height: innerHeight});
+window.addEventListener("resize", window.recheckFit);
 send("ready");

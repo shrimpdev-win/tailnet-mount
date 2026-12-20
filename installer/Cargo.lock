@@ -1897,7 +1897,7 @@ dependencies = [
 
 [[package]]
 name = "tailnet-mount-setup"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "serde",
  "serde_json",

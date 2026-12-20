@@ -3,10 +3,10 @@
   <h1>TailnetMount</h1>
   <p>Auto-Mount SMB Network Drives for Tailscale</p>
   <p>
-    <a href="https://shrimpdev.win/en/programs/tailnet-mount/"><img alt="Download — shrimpdev.win" src="https://img.shields.io/badge/Download-shrimpdev.win-2563EB"></a>
+    <a href="https://shrimpdev.win/en/programs/tailnet-mount/"><img alt="Download — shrimpdev.win" src="https://img.shields.io/badge/Download-shrimpdev.win-0F766E"></a>
     <a href="https://github.com/shrimpdev-win/tailnet-mount/actions/workflows/check.yml"><img alt="Checks" src="https://github.com/shrimpdev-win/tailnet-mount/actions/workflows/check.yml/badge.svg"></a>
     <a href="LICENSE"><img alt="License: GPL-3.0-only" src="https://img.shields.io/badge/License-GPL--3.0--only-475569"></a>
-    <a href="https://shrimpdev.win/en/programs/tailnet-mount/"><img alt="Version: 1.0.1" src="https://img.shields.io/badge/Version-1.0.1-2563EB"></a>
+    <a href="https://shrimpdev.win/en/programs/tailnet-mount/"><img alt="Version: 1.1.0" src="https://img.shields.io/badge/Version-1.1.0-0F766E"></a>
     <img alt="Platform: Windows 10/11" src="https://img.shields.io/badge/Platform-Windows%2010%2F11-475569">
     <img alt="Languages: EN · KO · JA · ZH" src="https://img.shields.io/badge/Languages-EN%20%C2%B7%20KO%20%C2%B7%20JA%20%C2%B7%20ZH-475569">
   </p>
@@ -43,7 +43,7 @@ TailnetMount lives in the Windows system tray. Pick an SMB share on a PC or NAS 
 
 Turn off **Auto-connect** to disconnect the drive and keep its saved entry.
 
-To share a folder from this PC, open **Share Folders**, choose a local folder and check the permissions before approving the Windows prompt. New shares default to read-only for your Windows account. Review any firewall warnings, especially if this PC already shares files over a LAN.
+To share a folder from this PC, open **Share Folders**, choose a local folder and check the permissions before approving the Windows prompt. New shares default to read-only for your Windows account with SMB3 encryption and Access-Based Enumeration enabled. Right-click any PC (or click `⋯`) to set an alias, hide offline devices, block a peer, or restrict local shares to selected PCs. Open **Settings → Security** to inspect host SMB posture, manage access rules, or trigger **Emergency Lock**. Review any firewall warnings, especially if this PC already shares files over a LAN.
 
 Official download pages · [English](https://shrimpdev.win/en/programs/tailnet-mount/) · [한국어](https://shrimpdev.win/ko/programs/tailnet-mount/) · [日本語](https://shrimpdev.win/ja/programs/tailnet-mount/) · [简体中文](https://shrimpdev.win/zh/programs/tailnet-mount/)
 
@@ -51,7 +51,7 @@ Official download pages · [English](https://shrimpdev.win/en/programs/tailnet-m
 
 The optional cleanup clears installer settings and removes the folders `%APPDATA%\app.tailnetmount.tray` and `%LOCALAPPDATA%\app.tailnetmount.tray`, including WebView data and cache. The following items remain even if you select cleanup.
 
-- Drive and share settings remain in `%APPDATA%\TailnetMount\config.json`. TailnetMount can reuse them after reinstallation.
+- Drive and share settings remain in `%APPDATA%\TailnetMount\config.json`, and encrypted access policies remain in `%APPDATA%\TailnetMount\security.dat`. TailnetMount can reuse them after reinstallation.
 - Saved remote credentials stay in **Windows Credential Manager**. Remove them there if you no longer need them.
 - Windows folder shares stay active and the original files remain intact. To stop sharing, use **Share Folders** before uninstalling.
 

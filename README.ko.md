@@ -3,10 +3,10 @@
   <h1>TailnetMount</h1>
   <p>Tailscale 공유 폴더 · 네트워크 드라이브</p>
   <p>
-    <a href="https://shrimpdev.win/ko/programs/tailnet-mount/"><img alt="Download — shrimpdev.win" src="https://img.shields.io/badge/Download-shrimpdev.win-2563EB"></a>
+    <a href="https://shrimpdev.win/ko/programs/tailnet-mount/"><img alt="Download — shrimpdev.win" src="https://img.shields.io/badge/Download-shrimpdev.win-0F766E"></a>
     <a href="https://github.com/shrimpdev-win/tailnet-mount/actions/workflows/check.yml"><img alt="Checks" src="https://github.com/shrimpdev-win/tailnet-mount/actions/workflows/check.yml/badge.svg"></a>
     <a href="LICENSE"><img alt="License: GPL-3.0-only" src="https://img.shields.io/badge/License-GPL--3.0--only-475569"></a>
-    <a href="https://shrimpdev.win/ko/programs/tailnet-mount/"><img alt="Version: 1.0.1" src="https://img.shields.io/badge/Version-1.0.1-2563EB"></a>
+    <a href="https://shrimpdev.win/ko/programs/tailnet-mount/"><img alt="Version: 1.1.0" src="https://img.shields.io/badge/Version-1.1.0-0F766E"></a>
     <img alt="Platform: Windows 10/11" src="https://img.shields.io/badge/Platform-Windows%2010%2F11-475569">
     <img alt="Languages: EN · KO · JA · ZH" src="https://img.shields.io/badge/Languages-EN%20%C2%B7%20KO%20%C2%B7%20JA%20%C2%B7%20ZH-475569">
   </p>
@@ -43,7 +43,7 @@ TailnetMount는 Windows 작업 표시줄의 알림 영역에서 실행됩니다.
 
 저장 목록에 드라이브를 남겨 두고 연결만 해제하려면 **자동 연결**을 끄세요.
 
-이 PC의 폴더를 공유하려면 **내 폴더 공유**에서 로컬 폴더를 선택하세요. 새 공유는 현재 Windows 계정에 읽기 전용 권한을 기본으로 부여합니다. 관리자 승인 전에 권한을 확인하고, 기존에 근거리 통신망으로 파일을 공유했다면 방화벽 경고도 살펴보세요.
+이 PC의 폴더를 공유하려면 **내 폴더 공유**에서 로컬 폴더를 선택하세요. 새 공유는 현재 Windows 계정에 읽기 전용 권한과 SMB3 전송 암호화·접근 기반 열거(ABE)를 기본으로 적용합니다. PC 목록에서 우클릭(또는 `⋯` 버튼)으로 별칭 지정, 오프라인 PC 숨기기, PC 차단(접근 제한), 내 공유 폴더 허용을 바로 설정할 수 있으며, **설정 → 보안**에서 호스트 SMB 점검과 **긴급 잠금**을 관리합니다. 관리자 승인 전에 권한을 확인하고, 기존에 근거리 통신망으로 파일을 공유했다면 방화벽 경고도 살펴보세요.
 
 언어별 공식 다운로드 페이지 · [English](https://shrimpdev.win/en/programs/tailnet-mount/) · [한국어](https://shrimpdev.win/ko/programs/tailnet-mount/) · [日本語](https://shrimpdev.win/ja/programs/tailnet-mount/) · [简体中文](https://shrimpdev.win/zh/programs/tailnet-mount/)
 
@@ -51,7 +51,7 @@ TailnetMount는 Windows 작업 표시줄의 알림 영역에서 실행됩니다.
 
 제거할 때 정리 옵션을 선택하면 설치 설정이 지워지고 WebView 데이터와 캐시가 들어 있는 두 폴더(`%APPDATA%\app.tailnetmount.tray`, `%LOCALAPPDATA%\app.tailnetmount.tray`)가 삭제됩니다. 이 옵션을 선택해도 다음 항목은 유지됩니다.
 
-- 드라이브와 공유 설정은 `%APPDATA%\TailnetMount\config.json`에 남아 재설치 후 다시 사용할 수 있습니다.
+- 드라이브와 공유 설정은 `%APPDATA%\TailnetMount\config.json`에, 암호화된 보안 정책은 `%APPDATA%\TailnetMount\security.dat`에 남아 재설치 후 다시 사용할 수 있습니다.
 - 저장한 원격 계정 정보는 **Windows 자격 증명 관리자**에 남습니다. 필요 없으면 여기에서 삭제하세요.
 - Windows 폴더 공유와 원본 파일은 그대로 유지됩니다. 공유를 중지하려면 앱을 제거하기 전에 **내 폴더 공유**에서 중지하세요.
 
